@@ -5,9 +5,9 @@
 对拍 + eager/graph 双模式性能 + 多核（block_dim）矩阵。
 
 流程（单 (blockDim, mode) 点，每 bd 独立进程）：
-    build_case（staging + resident 池 + 索引元数据）
+    build_case（staging + resident 块池 + 索引元数据）
     → RmtPool.create（握手建链，逐核通道）
-    → 行流导出（scatter：段内 [kv 大区][rope 大区]，恒等布局）
+    → 块表导出（scatter：拷贝清单整块写入远端 [kv 区][rope 区]，恒等/perm 布局）
     → gather submit → synchronize → result
     → golden round-trip 对拍（written 集合数据 + sentinel untouched 精确一致）
     → Event 计时（warmup×3 + repeat 中位）→ csv 行
@@ -30,7 +30,9 @@ import torch_npu
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from dsa_rmt import RmtPool, load_dsa_rmt_ops, npu_dsa_gather_rmt_submit, npu_dsa_gather_rmt_result  # noqa: E402
+from dsa_rmt import (RmtPool, load_dsa_rmt_ops,  # noqa: E402
+                     npu_dsa_gather_rmt_submit, npu_dsa_gather_rmt_result,
+                     npu_dsa_scatter_rmt_submit, npu_dsa_scatter_rmt_result)
 
 FATBIN_CANDIDATES = [
     "/usr/local/fatbin/dsa_rmt_kernel/dsa_rmt_kernel.o",
@@ -40,7 +42,7 @@ FATBIN_CANDIDATES = [
 BLOCK_SIZE = 128
 KV_DIM, ROPE_DIM = 512, 64
 SENTINEL = -1000.0
-# 每 miss 记录搬运字节 = 单 token 的 kv+rope（fp16）；gather/scatter 均为 per-token 粒度
+# 每 miss 记录搬运字节 = 单 token 的 kv+rope（fp16）；gather per-token、scatter per-block
 REC_BYTES = (KV_DIM + ROPE_DIM) * 2
 
 
@@ -121,25 +123,19 @@ def build_case(bs, query_count, key_len, misses_per_req, perm, dev):
 
 
 def build_layout(case, dev):
-    """行流导出布局 + gather 表组（恒等或 perm 布局）。
+    """远端段块布局 + scatter/gather 表组（恒等或 perm 布局）。
 
-    段内行流：[kv 大区：host 块序的 token 行][rope 大区：块序的 rope 字节流行]；
-    gather 表：kv/rope addr 表按块基址（块内 token 连续），恒等布局下表地址 = 段内
-    元素流位置（round-trip 对拍公式与 golden 同源）。
+    远端段双区：[kv 区 f_blk 块][rope 区 f_blk 块]；scatter 拷贝清单 块 q →
+    目标块 slot[q]（恒等 slot=q；perm slot=perm[q]）；gather 每源物理块的远端
+    基址与其目标块的自然位置一致（round-trip 对拍公式与 golden 同源）。
     """
     host_kv, host_rope = case["host_kv"], case["host_rope"]
     f_blk = host_kv.shape[0]
-    kv_rows_full = f_blk * BLOCK_SIZE
-    row_elems = KV_DIM  # 行 = 单 token 的 kv（rope 区按同宽行切）
-    rope_rows_full = f_blk * BLOCK_SIZE * ROPE_DIM // KV_DIM
+    seg_base = case["seg_base"]
+    blk_kv_bytes = BLOCK_SIZE * KV_DIM * 2
+    blk_rope_bytes = BLOCK_SIZE * ROPE_DIM * 2
+    rope_region_off = f_blk * blk_kv_bytes  # 段内 rope 区字节偏移
 
-    # 源行流：[kv 区（token 行）][rope 区（512 元素/行切）]
-    stream = torch.zeros(kv_rows_full + rope_rows_full, row_elems, dtype=torch.float16, device=dev)
-    stream[:kv_rows_full] = host_kv.view(f_blk * BLOCK_SIZE, KV_DIM)
-    stream[kv_rows_full:] = host_rope.reshape(f_blk * BLOCK_SIZE * ROPE_DIM // KV_DIM, KV_DIM)
-    src = stream.contiguous()
-
-    # 布局路由（恒等：块 q → 段 0 槽 q；perm：块 q → 槽 perm[q]）
     perm = case["perm"]
     if perm is None:
         gslot = torch.arange(f_blk, dtype=torch.int64)
@@ -148,14 +144,20 @@ def build_layout(case, dev):
     route = (gslot // f_blk).to(dev)  # 单段布局恒 0（保留表语义）
     slot = (gslot % f_blk).to(dev)
 
-    blk_kv_bytes = BLOCK_SIZE * KV_DIM * 2
-    blk_rope_bytes = BLOCK_SIZE * ROPE_DIM * 2
-    rope_region_off = kv_rows_full * (KV_DIM * 2)  # 段内 rope 区字节偏移
-    seg_base = case["seg_base"]
-    kv_addr = seg_base + slot * blk_kv_bytes
-    rope_addr = seg_base + rope_region_off + slot * blk_rope_bytes
-    return dict(src=src, route=route, total_rows=kv_rows_full + rope_rows_full,
-                kv_addr=kv_addr.to(torch.int64), rope_addr=rope_addr.to(torch.int64))
+    # gather 表：每源物理块 q 的远端基址（= 其目标块 slot[q] 的自然位置）
+    kv_addr = (seg_base + slot * blk_kv_bytes).to(torch.int64)
+    rope_addr = (seg_base + rope_region_off + slot * blk_rope_bytes).to(torch.int64)
+
+    # scatter 表：目标块自然位置（恒等放置）+ 拷贝清单
+    ar = torch.arange(f_blk, dtype=torch.int64)
+    sc_kv_addr = (seg_base + ar * blk_kv_bytes).to(dev)
+    sc_rope_addr = (seg_base + rope_region_off + ar * blk_rope_bytes).to(dev)
+    sc_route = torch.zeros(f_blk, dtype=torch.int64, device=dev)
+    src_blk = torch.arange(f_blk, dtype=torch.int32, device=dev)
+    dst_blk = slot.to(torch.int32)
+    return dict(route=route, kv_addr=kv_addr, rope_addr=rope_addr,
+                sc_kv_addr=sc_kv_addr, sc_rope_addr=sc_rope_addr, sc_route=sc_route,
+                src_blk=src_blk, dst_blk=dst_blk, blocks=f_blk)
 
 
 def median_us(launch, repeat):
@@ -184,10 +186,16 @@ def run_point(bd, case, server_ip, server_port, device, fatbin, mode, repeat):
         case["seg_base"] = pool.seg_base
         layout = build_layout(case, torch.device("npu", device))
 
-        # 导出（scatter：行流一次写；单 launch 512 行分片由 pool.scatter 内部处理）
+        # 导出（scatter：块表一次写，源池即 host_kv/host_rope 原生块池）
+        host_kv4 = case["host_kv"].view(-1, BLOCK_SIZE, 1, KV_DIM)
+        host_rope4 = case["host_rope"].view(-1, BLOCK_SIZE, 1, ROPE_DIM)
         t0 = time.time()
-        pool.scatter(layout["src"], 0, layout["total_rows"], KV_DIM * 2, block_dim=bd)
-        print("[test] scatter done, rows=%d (%.2fs)" % (layout["total_rows"], time.time() - t0))
+        hs = npu_dsa_scatter_rmt_submit(host_kv4, host_rope4, layout["src_blk"], layout["dst_blk"],
+                                        pool.mc_table, layout["sc_route"],
+                                        layout["sc_kv_addr"], layout["sc_rope_addr"])
+        torch.npu.synchronize()
+        npu_dsa_scatter_rmt_result(hs)
+        print("[test] scatter done, blocks=%d (%.2fs)" % (layout["blocks"], time.time() - t0))
 
         kv4 = case["res_kv"].view(case["res_kv"].shape[0], BLOCK_SIZE, 1, KV_DIM)
         rope4 = case["res_rope"].view(case["res_rope"].shape[0], BLOCK_SIZE, 1, ROPE_DIM)
@@ -197,7 +205,7 @@ def run_point(bd, case, server_ip, server_port, device, fatbin, mode, repeat):
             return npu_dsa_gather_rmt_submit(
                 kv4, rope4, case["res_tbl"], case["host_tbl"], case["pool_idx"], case["topk"],
                 case["slots"], case["mask"], BLOCK_SIZE, bs, pool.mc_table, layout["route"],
-                layout["kv_addr"], layout["rope_addr"], block_dim=bd)
+                layout["kv_addr"], layout["rope_addr"])
 
         # eager warmup 首跑（fatbin lazy load 图外纪律）+ round-trip 对拍
         h = submit()

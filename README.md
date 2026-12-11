@@ -5,7 +5,8 @@ dsa_rmt 提供两个跨 NPU 设备的远端内存搬运算子，基于 AIV 直�
 
 - **dsa_gather_rmt**：DSA miss 记录回源。按表驱动从远端内存池批量读取 per-token 的
   KV/RoPE 向量，直写本端 resident 物理块池。
-- **dsa_scatter_rmt**：批量行流写。将本地 HBM 行流按条带路由写入远端内存段。
+- **dsa_scatter_rmt**：批量块写。将设备侧源物理块按拷贝清单整块写入远端内存
+  池目标块（池导出/换出）。
 
 算子详细说明（接口、寻址模型、约束、错误码）见 `docs/`：
 

@@ -12,8 +12,9 @@
  *   终态：  word0 = (doneSeq=1 << 32) | errCode；
  *   word1   = 搬运作数（gather=record 数 / scatter=行数），终态后有效。
  *
- * 错误码分段：0x1xx=参数/表防御、0x2xx=WQE 追加（[16:24]=通信库返回码）、
- * 0x4xx=batch_commit、0x5xx=drain（[16:24]=通信库返回码）。
+ * 错误码分段：0x1xx=块表项非法（scatter；[16:24]=1 源侧/2 目标侧）、
+ * 0x2xx/0x3xx=WQE 追加（[16:24]=通信库返回码）、0x4xx=batch_commit、
+ * 0x5xx=drain（[16:24]=通信库返回码）。
  */
 
 #ifndef DSA_RMT_TYPES_H
@@ -21,22 +22,29 @@
 
 #include <cstdint>
 
-// ── dsa_scatter_rmt（批量写）：行流 + 段路由 ──────────────────────────────
-// 源为本地 HBM 行流（[rowLo, rowLo+rowCnt) × layerNum 层），行→段由核内直算
-// （stripe 行交错），目的段基址经 segBaseTbl 下发；行区间按核均分（尾核 +1）。
+// ── dsa_scatter_rmt（批量写）：块表驱动 ────────────────────────────────
+// 将设备侧源物理块整块写入远端内存池目标块（拷贝清单由调用方分配器给定，
+// srcBlkList[i] → dstBlkList[i]，每块 kv/rope 双区各一条 WQE）。
+// 源寻址一跳（源池 + 块号），目标寻址一跳（rmtKvAddr[dstBlk]，
+// 所在段由 rmtChannelIdx[dstBlk] 路由）。
 struct DsaScatterRmtArgs {
-    uint64_t mcTable;         // [blockDim] 每核 multi_channel_handle（int64 表）
-    uint64_t segBaseTbl;      // [nodeNum] 每段远端基址（int64 表）
-    uint64_t srcLayer0Base;   // 本地源层 0 基址
-    uint64_t srcLayerStride;  // 源层跨距（字节）
-    uint64_t status;
-    uint32_t perLayerSegRows;
-    uint32_t rowBytes;
-    uint32_t rowLo;           // 各层同区间 [rowLo, rowLo + rowCnt)
-    uint32_t rowCnt;
-    uint32_t layerNum;
-    uint32_t stripeRows;
-    uint32_t nodeNum;
+    uint64_t srcKv;            // [P_src, BS, 1, kvDim] 源 KV 物理块池
+    uint64_t srcRope;          // [P_src, BS, 1, ropeDim] 源 RoPE 物理块池
+    uint64_t srcBlkList;       // [N] int32 源物理块表
+    uint64_t dstBlkList;       // [N] int32 目标物理块表
+    uint64_t rmtMultiChannels; // [blockDim] int64 每核 multi_channel_handle
+    uint64_t rmtChannelIdx;    // [P_dst] int64 目标块→段号（channel_idx）
+    uint64_t rmtKvAddr;        // [P_dst] int64 目标块→远端 kv 区基址
+    uint64_t rmtRopeAddr;      // [P_dst] int64 目标块→远端 rope 区基址
+    uint64_t status;           // 每核 64B 槽（status + blockIdx*64）
+    uint32_t blkCnt;           // 拷贝清单长度（N）
+    uint32_t blockSize;        // 物理 block token 数
+    uint32_t kvDim;            // KV record 元素数
+    uint32_t ropeDim;          // RoPE record 元素数
+    uint32_t kvElemSize;       // KV 元素字节（1=int8 / 2=fp16）
+    uint32_t ropeElemSize;     // RoPE 元素字节
+    uint32_t srcBlkNum;        // 源物理块数（越界防御）
+    uint32_t dstBlkNum;        // 目标物理块数（越界防御）
     uint32_t reserved;
 };
 

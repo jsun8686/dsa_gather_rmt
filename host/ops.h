@@ -22,11 +22,12 @@ void GatherSubmit(uint64_t residentKv, uint64_t residentRope, uint64_t residentB
                   uint32_t hostTableWidth, uint32_t residentTableWidth, uint32_t hostBlkNum,
                   uint32_t residentBlkNum, uint64_t stream, uint32_t blockDim);
 
-// dsa_scatter_rmt 提交（同构）
-void ScatterSubmit(uint64_t mcTbl, uint64_t segBaseTbl, uint32_t perLayerSegRows, uint32_t rowBytes,
-                   uint32_t rowLo, uint32_t rowCnt, uint32_t layerNum, uint64_t srcLayer0Base,
-                   uint64_t srcLayerStride, uint32_t stripeRows, uint32_t nodeNum, uint64_t status,
-                   uint64_t stream, uint32_t blockDim);
+// dsa_scatter_rmt 提交（块表驱动：srcBlkList[i] → dstBlkList[i] 整块写入）
+void ScatterSubmit(uint64_t srcKv, uint64_t srcRope, uint64_t srcBlkList, uint64_t dstBlkList,
+                   uint64_t rmtMultiChannels, uint64_t rmtChannelIdx, uint64_t rmtKvAddr,
+                   uint64_t rmtRopeAddr, uint64_t status, uint32_t blkCnt, uint32_t blockSize,
+                   uint32_t kvDim, uint32_t ropeDim, uint32_t kvElemSize, uint32_t ropeElemSize,
+                   uint32_t srcBlkNum, uint32_t dstBlkNum, uint64_t stream, uint32_t blockDim);
 
 }  // namespace dsa_rmt
 

@@ -78,37 +78,46 @@ void GatherSubmit(uint64_t residentKv, uint64_t residentRope, uint64_t residentB
     LaunchKernel(KernelId::GATHER, &args, sizeof(args), blockDim, stream);
 }
 
-void ScatterSubmit(uint64_t mcTbl, uint64_t segBaseTbl, uint32_t perLayerSegRows, uint32_t rowBytes,
-                   uint32_t rowLo, uint32_t rowCnt, uint32_t layerNum, uint64_t srcLayer0Base,
-                   uint64_t srcLayerStride, uint32_t stripeRows, uint32_t nodeNum, uint64_t status,
-                   uint64_t stream, uint32_t blockDim)
+void ScatterSubmit(uint64_t srcKv, uint64_t srcRope, uint64_t srcBlkList, uint64_t dstBlkList,
+                   uint64_t rmtMultiChannels, uint64_t rmtChannelIdx, uint64_t rmtKvAddr,
+                   uint64_t rmtRopeAddr, uint64_t status, uint32_t blkCnt, uint32_t blockSize,
+                   uint32_t kvDim, uint32_t ropeDim, uint32_t kvElemSize, uint32_t ropeElemSize,
+                   uint32_t srcBlkNum, uint32_t dstBlkNum, uint64_t stream, uint32_t blockDim)
 {
-    if (rowBytes == 0 || rowBytes % 128 != 0) {
-        throw std::runtime_error("dsa_scatter_rmt: rowBytes must be positive and 128B aligned");
+    if (blockSize == 0 || blkCnt == 0) {
+        throw std::runtime_error("dsa_scatter_rmt: blockSize/blkCnt must be positive");
     }
-    if (rowCnt == 0) {
-        throw std::runtime_error("dsa_scatter_rmt: rowCnt must be positive");
+    if (kvDim == 0 || ropeDim == 0) {
+        throw std::runtime_error("dsa_scatter_rmt: kvDim/ropeDim must be positive");
     }
-    if (layerNum == 0 || nodeNum == 0 || stripeRows == 0) {
-        throw std::runtime_error("dsa_scatter_rmt: layerNum/nodeNum/stripeRows must be positive");
+    if (kvElemSize == 0 || ropeElemSize == 0 || kvElemSize > 2 || ropeElemSize > 2) {
+        throw std::runtime_error("dsa_scatter_rmt: elem size must be 1 (int8) or 2 (fp16/bf16)");
+    }
+    if (kvDim * kvElemSize % 32 != 0 || ropeDim * ropeElemSize % 32 != 0) {
+        throw std::runtime_error("dsa_scatter_rmt: kv/rope record bytes must be 32B aligned");
     }
     if (blockDim == 0) {
         throw std::runtime_error("dsa_scatter_rmt: blockDim must be positive");
     }
     ClearStatus(status, blockDim);  // 清陈旧 doneSeq（scatter 为图外一次性提交，memset 安全）
     DsaScatterRmtArgs args{};
-    args.mcTable = mcTbl;
-    args.segBaseTbl = segBaseTbl;
-    args.srcLayer0Base = srcLayer0Base;
-    args.srcLayerStride = srcLayerStride;
+    args.srcKv = srcKv;
+    args.srcRope = srcRope;
+    args.srcBlkList = srcBlkList;
+    args.dstBlkList = dstBlkList;
+    args.rmtMultiChannels = rmtMultiChannels;
+    args.rmtChannelIdx = rmtChannelIdx;
+    args.rmtKvAddr = rmtKvAddr;
+    args.rmtRopeAddr = rmtRopeAddr;
     args.status = status;
-    args.perLayerSegRows = perLayerSegRows;
-    args.rowBytes = rowBytes;
-    args.rowLo = rowLo;
-    args.rowCnt = rowCnt;
-    args.layerNum = layerNum;
-    args.stripeRows = stripeRows;
-    args.nodeNum = nodeNum;
+    args.blkCnt = blkCnt;
+    args.blockSize = blockSize;
+    args.kvDim = kvDim;
+    args.ropeDim = ropeDim;
+    args.kvElemSize = kvElemSize;
+    args.ropeElemSize = ropeElemSize;
+    args.srcBlkNum = srcBlkNum;
+    args.dstBlkNum = dstBlkNum;
     LaunchKernel(KernelId::SCATTER, &args, sizeof(args), blockDim, stream);
 }
 

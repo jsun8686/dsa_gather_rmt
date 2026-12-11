@@ -55,12 +55,12 @@ def _elem_size(dt):
 
 def _validate(resident_kv_cache, resident_rope_cache, resident_block_table, host_block_table,
               request_pool_indices, topk_token_positions, resident_slots, miss_mask, block_size,
-              num_requests, rmt_multi_channels, rmt_channel_idx, rmt_kv_addr, rmt_rope_addr, block_dim=1):
+              num_requests, rmt_mc_list, rmt_mc_index, rmt_kv_addr, rmt_rope_addr):
     """全量校验（gather 张量面）；返回 launch 所需推导量。"""
     bs = int(block_size)
     nreq = int(num_requests)
-    if bs <= 0 or nreq <= 0 or int(block_dim) <= 0:
-        raise ValueError("block_size/num_requests/block_dim must be positive")
+    if bs <= 0 or nreq <= 0:
+        raise ValueError("block_size/num_requests must be positive")
     for t, name in ((resident_kv_cache, "resident_kv_cache"), (resident_rope_cache, "resident_rope_cache")):
         if t.dim() != 4 or t.shape[2] != 1:
             raise ValueError("%s: shape must be [P, block_size, 1, dim], got %s" % (name, tuple(t.shape)))
@@ -89,7 +89,7 @@ def _validate(resident_kv_cache, resident_rope_cache, resident_block_table, host
             raise TypeError("%s: dtype must be int32, got %s" % (name, t.dtype))
         if not t.is_contiguous():
             raise ValueError("%s: must be contiguous" % name)
-    for t, name in ((rmt_multi_channels, "rmt_multi_channels"), (rmt_channel_idx, "rmt_channel_idx"),
+    for t, name in ((rmt_mc_list, "rmt_mc_list"), (rmt_mc_index, "rmt_mc_index"),
                     (rmt_kv_addr, "rmt_kv_addr"), (rmt_rope_addr, "rmt_rope_addr")):
         if t.dtype != torch.int64:
             raise TypeError("%s: dtype must be int64, got %s" % (name, t.dtype))
@@ -108,15 +108,12 @@ def _validate(resident_kv_cache, resident_rope_cache, resident_block_table, host
     if rmt_rope_addr.shape[0] != host_blk_num:
         raise ValueError("rmt_kv/rope_addr tables length %d/%d inconsistent" % (
             host_blk_num, rmt_rope_addr.shape[0]))
-    if rmt_channel_idx.shape[0] != host_blk_num:
-        raise ValueError("rmt_channel_idx length %d != host_blk_num %d" % (
-            rmt_channel_idx.shape[0], host_blk_num))
-    if rmt_multi_channels.shape[0] != int(block_dim):
-        raise ValueError("rmt_multi_channels length %d != block_dim %d (re-link pool with "
-                         "n_cores=block_dim)" % (rmt_multi_channels.shape[0], int(block_dim)))
+    if rmt_mc_index.shape[0] != host_blk_num:
+        raise ValueError("rmt_mc_index length %d != host_blk_num %d" % (
+            rmt_mc_index.shape[0], host_blk_num))
     tensors = (resident_kv_cache, resident_rope_cache, resident_block_table, host_block_table,
                request_pool_indices, topk_token_positions, resident_slots, miss_mask,
-               rmt_multi_channels, rmt_channel_idx, rmt_kv_addr, rmt_rope_addr)
+               rmt_mc_list, rmt_mc_index, rmt_kv_addr, rmt_rope_addr)
     for t in tensors:
         if t.device != resident_kv_cache.device:
             raise ValueError("all tensors must be on %s, got %s" % (resident_kv_cache.device, t.device))
@@ -126,70 +123,91 @@ def _validate(resident_kv_cache, resident_rope_cache, resident_block_table, host
 def npu_dsa_gather_rmt_submit(resident_kv_cache, resident_rope_cache, resident_block_table,
                               host_block_table, request_pool_indices, topk_token_positions,
                               resident_slots, miss_mask, block_size, num_requests,
-                              rmt_multi_channels, rmt_channel_idx, rmt_kv_addr,
-                              rmt_rope_addr, block_dim=1):
-    """dsa_gather_rmt 纯提交：launch 到当前流，返回等待句柄。"""
+                              rmt_mc_list, rmt_mc_index, rmt_kv_addr, rmt_rope_addr):
+    """dsa_gather_rmt 纯提交：launch 到当前流，返回等待句柄。
+
+    并行核数由 rmt_mc_list 长度决定（= 建链 n_cores）。
+    """
     bs, nreq, kv_dim, rope_dim, kv_elem, rope_elem, res_blk, host_blk = _validate(
         resident_kv_cache, resident_rope_cache, resident_block_table, host_block_table,
         request_pool_indices, topk_token_positions, resident_slots, miss_mask, block_size, num_requests,
-        rmt_multi_channels, rmt_channel_idx, rmt_kv_addr, rmt_rope_addr, block_dim=int(block_dim))
-    st = _acquire_status(resident_kv_cache.device, int(block_dim))
+        rmt_mc_list, rmt_mc_index, rmt_kv_addr, rmt_rope_addr)
+    bd = int(rmt_mc_list.shape[0])
+    st = _acquire_status(resident_kv_cache.device, bd)
     stream = torch.npu.current_stream().npu_stream
     _dsa_rmt.gather_submit(
         resident_kv_cache.data_ptr(), resident_rope_cache.data_ptr(), resident_block_table.data_ptr(),
         host_block_table.data_ptr(), request_pool_indices.data_ptr(), topk_token_positions.data_ptr(),
-        resident_slots.data_ptr(), miss_mask.data_ptr(), rmt_multi_channels.data_ptr(),
-        rmt_channel_idx.data_ptr(), rmt_kv_addr.data_ptr(), rmt_rope_addr.data_ptr(), st, nreq,
+        resident_slots.data_ptr(), miss_mask.data_ptr(), rmt_mc_list.data_ptr(),
+        rmt_mc_index.data_ptr(), rmt_kv_addr.data_ptr(), rmt_rope_addr.data_ptr(), st, nreq,
         topk_token_positions.shape[1], bs, kv_dim, rope_dim, kv_elem, rope_elem,
         host_block_table.shape[0], host_block_table.shape[1], resident_block_table.shape[1],
-        host_blk, res_blk, stream, int(block_dim))
-    return DsaRmtOpStatus(st, int(block_dim))
+        host_blk, res_blk, stream, bd)
+    return DsaRmtOpStatus(st, bd)
 
 
-def npu_dsa_scatter_rmt_submit(src, rmt_multi_channels, rmt_seg_base, row_lo, row_cnt, row_bytes,
-                               layer_num=1, per_layer_seg_rows=0, src_layer_stride=0, stripe_rows=1,
-                               node_num=1, block_dim=1):
-    """dsa_scatter_rmt 纯提交（地址级：src 为连续行流张量/指针，表为 int64 device 表）。
+def npu_dsa_scatter_rmt_submit(src_kv, src_rope, src_blk_list, dst_blk_list,
+                               rmt_mc_list, rmt_mc_index, rmt_kv_addr, rmt_rope_addr):
+    """dsa_scatter_rmt 纯提交（块表驱动）：按拷贝清单整块写入远端内存池。
 
-    src 语义 = 本次调用区域的第 0 行（row_lo 相对寻址）；layer_num 层共享行区间，
-    层距 src_layer_stride（0 表示单层/无层距）。图外一次性导出语义（内部不清零
-    状态槽之外的 device 状态）。
+    src_kv/src_rope 为设备侧源物理块池（[P_src, block_size, 1, dim]，双池同块索引）；
+    拷贝清单 src_blk_list[i] → dst_blk_list[i]（分配器给定）；rmt_kv_addr/rmt_rope_addr
+    为目标块远端基址表（[P_dst]，rmt_mc_index 为目标块所在段号表）。
+    并行核数由 rmt_mc_list 长度决定（= 建链 n_cores）。
     """
-    if int(block_dim) <= 0:
-        raise ValueError("block_dim must be positive")
-    for t, name in ((rmt_multi_channels, "rmt_multi_channels"), (rmt_seg_base, "rmt_seg_base")):
-        if t.dtype != torch.int64:
-            raise TypeError("%s: dtype must be int64, got %s" % (name, t.dtype))
+    for t, name in ((src_kv, "src_kv"), (src_rope, "src_rope")):
+        if t.dim() != 4 or t.shape[2] != 1:
+            raise ValueError("%s: shape must be [P, block_size, 1, dim], got %s" % (name, tuple(t.shape)))
         if not t.is_contiguous():
             raise ValueError("%s: must be contiguous" % name)
-    if rmt_multi_channels.shape[0] != int(block_dim):
-        raise ValueError("rmt_multi_channels length %d != block_dim %d" % (
-            rmt_multi_channels.shape[0], int(block_dim)))
-    if rmt_seg_base.shape[0] != int(node_num):
-        raise ValueError("rmt_seg_base length %d != node_num %d" % (rmt_seg_base.shape[0], int(node_num)))
-    if row_bytes <= 0 or row_bytes % 128 != 0:
-        raise ValueError("row_bytes must be positive and 128B aligned")
-    if row_cnt <= 0:
-        raise ValueError("row_cnt must be positive")
-    per_seg = int(per_layer_seg_rows) if per_layer_seg_rows else int(row_cnt)
-    stride = int(src_layer_stride) if src_layer_stride else int(row_cnt) * row_bytes
-    dev = src.device if hasattr(src, "device") else rmt_multi_channels.device
-    st = _acquire_status(dev, int(block_dim))
+    kv_dt, rope_dt = src_kv.dtype, src_rope.dtype
+    if (kv_dt, rope_dt) not in _DTYPE_PAIRS:
+        raise TypeError("dtype pair must be fp16/fp16, bf16/bf16 or int8+bf16, got %s/%s" % (kv_dt, rope_dt))
+    src_blk_num = src_kv.shape[0]
+    if src_rope.shape[0] != src_blk_num:
+        raise ValueError("src pools block num mismatch: %d vs %d" % (src_blk_num, src_rope.shape[0]))
+    bs = int(src_kv.shape[1])
+    if src_rope.shape[1] != bs:
+        raise ValueError("src pools block size mismatch: %d vs %d" % (bs, src_rope.shape[1]))
+    kv_dim, rope_dim = src_kv.shape[3], src_rope.shape[3]
+    kv_elem, rope_elem = _elem_size(kv_dt), _elem_size(rope_dt)
+    if kv_dim * kv_elem % 32 != 0 or rope_dim * rope_elem % 32 != 0:
+        raise ValueError("kv/rope record bytes must be 32B aligned: %dx%d / %dx%d" % (
+            kv_dim, kv_elem, rope_dim, rope_elem))
+    for t, name in ((src_blk_list, "src_blk_list"), (dst_blk_list, "dst_blk_list")):
+        if t.dtype != torch.int32:
+            raise TypeError("%s: dtype must be int32, got %s" % (name, t.dtype))
+        if t.dim() != 1 or not t.is_contiguous():
+            raise ValueError("%s: must be contiguous 1-D" % name)
+    blk_cnt = int(src_blk_list.shape[0])
+    if blk_cnt <= 0 or dst_blk_list.shape[0] != blk_cnt:
+        raise ValueError("copy list length mismatch: src=%d dst=%d" % (blk_cnt, dst_blk_list.shape[0]))
+    for t, name in ((rmt_mc_list, "rmt_mc_list"), (rmt_mc_index, "rmt_mc_index"),
+                    (rmt_kv_addr, "rmt_kv_addr"), (rmt_rope_addr, "rmt_rope_addr")):
+        if t.dtype != torch.int64:
+            raise TypeError("%s: dtype must be int64, got %s" % (name, t.dtype))
+        if t.dim() != 1 or not t.is_contiguous():
+            raise ValueError("%s: must be contiguous 1-D" % name)
+    dst_blk_num = int(rmt_kv_addr.shape[0])
+    if rmt_rope_addr.shape[0] != dst_blk_num or rmt_mc_index.shape[0] != dst_blk_num:
+        raise ValueError("rmt table length inconsistent: kv=%d rope=%d index=%d" % (
+            dst_blk_num, rmt_rope_addr.shape[0], rmt_mc_index.shape[0]))
+    bd = int(rmt_mc_list.shape[0])
+    if bd <= 0:
+        raise ValueError("rmt_mc_list must not be empty")
+    tensors = (src_kv, src_rope, src_blk_list, dst_blk_list,
+               rmt_mc_list, rmt_mc_index, rmt_kv_addr, rmt_rope_addr)
+    for t in tensors:
+        if t.device != src_kv.device:
+            raise ValueError("all tensors must be on %s, got %s" % (src_kv.device, t.device))
+    st = _acquire_status(src_kv.device, bd)
     stream = torch.npu.current_stream().npu_stream
-    _dsa_rmt.scatter_submit(rmt_multi_channels.data_ptr(), rmt_seg_base.data_ptr(), per_seg, row_bytes,
-                            int(row_lo), int(row_cnt), int(layer_num), _ptr(src), stride,
-                            int(stripe_rows), int(node_num), st, stream, int(block_dim))
-    return DsaRmtOpStatus(st, int(block_dim))
-
-
-def _ptr(x) -> int:
-    """tensor（含 data_ptr）或已是指针 int → device 地址"""
-    if isinstance(x, int):
-        return x
-    dp = getattr(x, "data_ptr", None)
-    if dp is None:
-        raise TypeError("expect tensor or int address, got {}".format(type(x)))
-    return dp()
+    _dsa_rmt.scatter_submit(src_kv.data_ptr(), src_rope.data_ptr(), src_blk_list.data_ptr(),
+                            dst_blk_list.data_ptr(), rmt_mc_list.data_ptr(), rmt_mc_index.data_ptr(),
+                            rmt_kv_addr.data_ptr(), rmt_rope_addr.data_ptr(), st, blk_cnt, bs,
+                            kv_dim, rope_dim, kv_elem, rope_elem, src_blk_num, dst_blk_num,
+                            stream, bd)
+    return DsaRmtOpStatus(st, bd)
 
 
 def npu_dsa_gather_rmt_result(handle):

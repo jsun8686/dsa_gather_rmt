@@ -28,9 +28,8 @@ handle = npu_dsa_gather_rmt_submit(
     request_pool_indices, topk_token_positions,
     resident_slots, miss_mask,                   # 记录面
     block_size, num_requests,                    # 结构参数
-    rmt_multi_channels, rmt_channel_idx,         # 通道/路由表（RmtPool 提供）
+    rmt_mc_list, rmt_mc_index,                   # 通道/路由表（RmtPool 提供）
     rmt_kv_addr, rmt_rope_addr,
-    block_dim=1,                                 # 须等于建链 n_cores
 )
 ```
 
@@ -46,10 +45,9 @@ handle = npu_dsa_gather_rmt_submit(
 | `miss_mask` | `[num_requests, query_count]` int32 | 搬运开关（非 0 才搬运） |
 | `block_size` | int | 物理 block 的 token 数（`>0`） |
 | `num_requests` | int | batch 行数（`>0`，须与表 dim0 一致） |
-| `rmt_multi_channels` | `[block_dim]` int64 | 每核通信通道句柄（`RmtPool.mc_table`） |
-| `rmt_channel_idx` | `[P_src]` int64 | 源物理块 → 远端段号 |
+| `rmt_mc_list` | `[n_cores]` int64 | 每核通信通道句柄（`RmtPool.mc_table`）；并行核数由此推导（= 建链 `n_cores`） |
+| `rmt_mc_index` | `[P_src]` int64 | 源物理块 → 远端段号 |
 | `rmt_kv_addr` / `rmt_rope_addr` | `[P_src]` int64 | 源物理块 → 远端区基址（device VA） |
-| `block_dim` | int | 并行核数，须等于建链时的 `n_cores` |
 
 返回等待句柄 `DsaRmtOpStatus(status_addr, block_dim)`。
 
@@ -106,16 +104,16 @@ dstKvAddr = resident_kv_cache 基址 + (dstBlk * block_size + slot % block_size)
 - 单条记录字节数须 32B 对齐：`kv_dim * kvElemSize % 32 == 0`（rope 同构），
   否则提交层直接拒绝（URMA WQE 对齐要求）；
 - 全部表张量 int32、地址/通道表 int64，均须连续（contiguous）；
-- 所有张量同一 device；`rmt_multi_channels` 长度必须等于 `block_dim`
-（通道句柄逐核各一）。
+- 所有张量同一 device；并行核数由 `rmt_mc_list` 长度决定（= 建链 `n_cores`，
+  通道句柄逐核各一）。
 
 ## 5. 多核并行模型
 
 - 任务单元为 pair，`pairCount = num_requests * query_count`；
-- pair 区间按核均分（尾核 +1），核间零依赖、无通信，天然多核（`block_dim=1`
+- pair 区间按核均分（尾核 +1），核间零依赖、无通信，天然多核（单核句柄
   即单核）；
 - 每核一条独立通信通道（独立 Jetty/SQ，提交物理隔离），源物理块所在段由
-  `rmt_channel_idx` 路由；
+  `rmt_mc_index` 路由；
 - 状态页每核独占 64B 槽，`result` 逐核校验。
 
 ## 6. 状态页与错误码
@@ -151,7 +149,7 @@ pool.create(hbm_addr, hbm_size, "build/kernel/dsa_rmt_kernel.o")
 # 3) 提交 + 校验
 h = npu_dsa_gather_rmt_submit(resident_kv, resident_rope, res_blk_table, host_blk_table,
                               pool_indices, topk, slots, mask, 128, num_requests,
-                              pool.mc_table, route, kv_addr, rope_addr, block_dim=4)
+                              pool.mc_table, route, kv_addr, rope_addr)
 torch.npu.synchronize()
 npu_dsa_gather_rmt_result(h)
 

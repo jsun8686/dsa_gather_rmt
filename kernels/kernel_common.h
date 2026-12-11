@@ -1,7 +1,7 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
  * DSA remote-memory operators is licensed under Mulan PSL v2.
- * AIV 内核公共部分：状态页写回（UB+MTE3）/ c310 收尾 flush / 行→段映射。
+ * AIV 内核公共部分：状态页写回（UB+MTE3）/ c310 收尾 flush。
  * 通信面统一 asc::asccomm 批量接口（make_batch_handle/get_handle_ref/read_nbi/
  * write_nbi/batch_commit/drain）——批量接口无需 asccomm_init，UB 工作区由
  * make_batch_handle 绑定。约束：每个编译单元只定义一个 kernel（fatbin 工具链）。
@@ -86,17 +86,6 @@ static inline __aicore__ void DsaRmtKernelEpilogue()
 #else
 #warning "__DAV_C310__ NOT defined: DsaRmtKernelEpilogue is EMPTY (scalar GM stores will not be flushed)"
 #endif
-}
-
-// 行归属映射（stripe 行交错：全局行 r → 段 (r/stripe)%nodeNum、段内行 (r/stripe)/nodeNum）
-static inline __aicore__ uint32_t DsaRmtNodeOf(uint32_t row, uint32_t stripeRows, uint32_t nodeNum)
-{
-    return (stripeRows == 0) ? 0 : ((row / stripeRows) % nodeNum);
-}
-
-static inline __aicore__ uint32_t DsaRmtSegRowOf(uint32_t row, uint32_t stripeRows, uint32_t nodeNum)
-{
-    return (stripeRows == 0) ? row : ((row / stripeRows) / nodeNum);
 }
 
 #endif  // DSA_RMT_KERNEL_COMMON_H

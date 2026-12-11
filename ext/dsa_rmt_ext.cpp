@@ -464,13 +464,15 @@ void OpsGatherSubmit(uint64_t residentKv, uint64_t residentRope, uint64_t reside
                           hostBlkNum, residentBlkNum, stream, blockDim);
 }
 
-void OpsScatterSubmit(uint64_t mcTbl, uint64_t segBaseTbl, uint32_t perLayerSegRows, uint32_t rowBytes,
-                      uint32_t rowLo, uint32_t rowCnt, uint32_t layerNum, uint64_t srcLayer0Base,
-                      uint64_t srcLayerStride, uint32_t stripeRows, uint32_t nodeNum, uint64_t status,
-                      uint64_t stream, uint32_t blockDim)
+void OpsScatterSubmit(uint64_t srcKv, uint64_t srcRope, uint64_t srcBlkList, uint64_t dstBlkList,
+                      uint64_t rmtMultiChannels, uint64_t rmtChannelIdx, uint64_t rmtKvAddr,
+                      uint64_t rmtRopeAddr, uint64_t status, uint32_t blkCnt, uint32_t blockSize,
+                      uint32_t kvDim, uint32_t ropeDim, uint32_t kvElemSize, uint32_t ropeElemSize,
+                      uint32_t srcBlkNum, uint32_t dstBlkNum, uint64_t stream, uint32_t blockDim)
 {
-    dsa_rmt::ScatterSubmit(mcTbl, segBaseTbl, perLayerSegRows, rowBytes, rowLo, rowCnt, layerNum,
-                           srcLayer0Base, srcLayerStride, stripeRows, nodeNum, status, stream, blockDim);
+    dsa_rmt::ScatterSubmit(srcKv, srcRope, srcBlkList, dstBlkList, rmtMultiChannels, rmtChannelIdx,
+                           rmtKvAddr, rmtRopeAddr, status, blkCnt, blockSize, kvDim, ropeDim,
+                           kvElemSize, ropeElemSize, srcBlkNum, dstBlkNum, stream, blockDim);
 }
 
 PYBIND11_MODULE(_dsa_rmt, m)
@@ -493,15 +495,17 @@ PYBIND11_MODULE(_dsa_rmt, m)
     m.def("gather_submit", &OpsGatherSubmit, py::arg("resident_kv"), py::arg("resident_rope"),
           py::arg("resident_block_table"), py::arg("host_block_table"), py::arg("request_pool_indices"),
           py::arg("topk_token_positions"), py::arg("resident_slots"), py::arg("miss_mask"),
-          py::arg("rmt_multi_channels"), py::arg("rmt_channel_idx"), py::arg("rmt_kv_addr"),
+          py::arg("rmt_mc_list"), py::arg("rmt_mc_index"), py::arg("rmt_kv_addr"),
           py::arg("rmt_rope_addr"), py::arg("status"), py::arg("num_requests"), py::arg("query_count"),
           py::arg("block_size"), py::arg("kv_dim"), py::arg("rope_dim"), py::arg("kv_elem_size"),
           py::arg("rope_elem_size"), py::arg("host_pool_capacity"), py::arg("host_table_width"),
           py::arg("resident_table_width"), py::arg("host_blk_num"), py::arg("resident_blk_num"),
           py::arg("stream") = 0, py::arg("block_dim") = 1);
-    m.def("scatter_submit", &OpsScatterSubmit, py::arg("mc_tbl"), py::arg("seg_base_tbl"),
-          py::arg("per_layer_seg_rows"), py::arg("row_bytes"), py::arg("row_lo"), py::arg("row_cnt"),
-          py::arg("layer_num"), py::arg("src_layer0_base"), py::arg("src_layer_stride"),
-          py::arg("stripe_rows"), py::arg("node_num"), py::arg("status"), py::arg("stream") = 0,
+    m.def("scatter_submit", &OpsScatterSubmit, py::arg("src_kv"), py::arg("src_rope"),
+          py::arg("src_blk_list"), py::arg("dst_blk_list"), py::arg("rmt_mc_list"),
+          py::arg("rmt_mc_index"), py::arg("rmt_kv_addr"), py::arg("rmt_rope_addr"),
+          py::arg("status"), py::arg("blk_cnt"), py::arg("block_size"), py::arg("kv_dim"),
+          py::arg("rope_dim"), py::arg("kv_elem_size"), py::arg("rope_elem_size"),
+          py::arg("src_blk_num"), py::arg("dst_blk_num"), py::arg("stream") = 0,
           py::arg("block_dim") = 1);
 }
