@@ -39,6 +39,23 @@ constexpr uint32_t DSA_RMT_BATCH_DRAIN_LIMIT = 512; // 已提交未 Drain 的在
 constexpr uint32_t DSA_RMT_CHUNK_PAIRS = 1024;         // 大表分块粒度（pair 数）
 constexpr uint32_t DSA_RMT_UB_TABLE_BUDGET = 192 * 1024; // 表缓存 UB 预算（字节）
 
+// CQE 策略：批末条（闸门计数达限）与全局末对末条带 cqe=1 作为完成哨兵，
+// 其余 cqe=0（单流保序下哨兵落地即全批完成，drain 依累计 CQE 追踪）
+constexpr asc::wqe_entry DSA_RMT_WQE_NO_CQE = {
+    .odr = 5,
+    .fence = 1,
+    .se = 0,
+    .cqe = 0,
+    .inline_en = 0,
+};
+constexpr asc::wqe_entry DSA_RMT_WQE_CQE = {
+    .odr = 5,
+    .fence = 1,
+    .se = 0,
+    .cqe = 1,
+    .inline_en = 0,
+};
+
 // pair 解析结果：校验通过且 miss 时填充，调用方据此追加批量读
 struct RmtPairInfo {
     int64_t channelIdx;    // 源块所在段号（rmtChannelIdx[srcBlk]，get_handle_ref 的 channel_idx）
@@ -275,14 +292,21 @@ static __aicore__ inline int32_t RmtAppendGate(asc::asccomm<asc::COMM_PROTOCOL_U
 template <typename BH>
 static __aicore__ inline uint64_t RmtPostPair(asc::asccomm<asc::COMM_PROTOCOL_UB_CTP> &ac, BH &bh,
                                               __gm__ uint8_t *resKvGm, __gm__ uint8_t *resRopeGm,
-                                              const RmtPairInfo &rp, uint64_t pair, uint64_t kvRecBytes,
-                                              uint64_t ropeRecBytes, uint32_t &pending, uint32_t &committed,
-                                              uint64_t &copied)
+                                              const RmtPairInfo &rp, bool lastPair, uint64_t pair,
+                                              uint64_t kvRecBytes, uint64_t ropeRecBytes, uint32_t &pending,
+                                              uint32_t &committed, uint64_t &copied)
 {
     const uint32_t channelIdx = static_cast<uint32_t>(rp.channelIdx);
     auto &kvRef = ac.get_handle_ref(bh, channelIdx, rp.srcKv);
-    int32_t ret = ac.read_nbi(kvRef, reinterpret_cast<GM_ADDR>(resKvGm + rp.dstKvOff), rp.srcKv,
-                               static_cast<uint32_t>(kvRecBytes));
+    const bool kvCqe = (pending + 1 == DSA_RMT_BATCH_WQEBB_LIMIT) || (lastPair && ropeRecBytes == 0);
+    int32_t ret;
+    if (kvCqe) {
+        ret = ac.read_nbi<DSA_RMT_WQE_CQE>(kvRef, reinterpret_cast<GM_ADDR>(resKvGm + rp.dstKvOff), rp.srcKv,
+                                           static_cast<uint32_t>(kvRecBytes));
+    } else {
+        ret = ac.read_nbi<DSA_RMT_WQE_NO_CQE>(kvRef, reinterpret_cast<GM_ADDR>(resKvGm + rp.dstKvOff), rp.srcKv,
+                                              static_cast<uint32_t>(kvRecBytes));
+    }
     if (ret != asc::HCOMM_SUCCESS) {
         return 0x200 + (pair & 0xFF) + (static_cast<uint64_t>(ret) << 16);
     }
@@ -293,8 +317,14 @@ static __aicore__ inline uint64_t RmtPostPair(asc::asccomm<asc::COMM_PROTOCOL_UB
     }
     if (ropeRecBytes > 0) {  // rope 与 kv 同流同 handle（单流提交，无分相）
         auto &ropeRef = ac.get_handle_ref(bh, channelIdx, rp.srcRope);
-        ret = ac.read_nbi(ropeRef, reinterpret_cast<GM_ADDR>(resRopeGm + rp.dstRopeOff), rp.srcRope,
-                          static_cast<uint32_t>(ropeRecBytes));
+        const bool ropeCqe = (pending + 1 == DSA_RMT_BATCH_WQEBB_LIMIT) || lastPair;
+        if (ropeCqe) {
+            ret = ac.read_nbi<DSA_RMT_WQE_CQE>(ropeRef, reinterpret_cast<GM_ADDR>(resRopeGm + rp.dstRopeOff),
+                                               rp.srcRope, static_cast<uint32_t>(ropeRecBytes));
+        } else {
+            ret = ac.read_nbi<DSA_RMT_WQE_NO_CQE>(ropeRef, reinterpret_cast<GM_ADDR>(resRopeGm + rp.dstRopeOff),
+                                                  rp.srcRope, static_cast<uint32_t>(ropeRecBytes));
+        }
         if (ret != asc::HCOMM_SUCCESS) {
             return 0x300 + (pair & 0xFF) + (static_cast<uint64_t>(ret) << 16);
         }
@@ -413,8 +443,8 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
                 if (!RmtResolvePairUb(args, pair, cs, cache, *cur, rp)) {
                     continue;
                 }
-                const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, resRopeGm, rp, pair, kvRecBytes,
-                                                ropeRecBytes, pending, committed, copied);
+                const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, resRopeGm, rp, pair + 1 == hi, pair,
+                                                kvRecBytes, ropeRecBytes, pending, committed, copied);
                 if (ec != 0) {
                     DsaRmtStatusFinish(w, ec);
                     DsaRmtKernelEpilogue();
@@ -435,8 +465,8 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
             if (!RmtResolvePair(args, pair, rp)) {
                 continue;
             }
-            const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, resRopeGm, rp, pair, kvRecBytes,
-                                            ropeRecBytes, pending, committed, copied);
+            const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, resRopeGm, rp, pair + 1 == pairEnd, pair,
+                                            kvRecBytes, ropeRecBytes, pending, committed, copied);
             if (ec != 0) {
                 DsaRmtStatusFinish(w, ec);
                 DsaRmtKernelEpilogue();
