@@ -26,6 +26,28 @@ tests/     test_dsa_rmt.py：round-trip 一致性 + eager/graph 性能 + 多核�
 docs/      算子文档
 ```
 
+## Python 接口
+
+两层：
+
+- **原语层**（`dsa_rmt.ops`）：`npu_dsa_gather_rmt_submit` / `npu_dsa_scatter_rmt_submit`
+  纯提交 + `*_result` 纯读校验（图捕获区间内只调 submit，回放后 synchronize →
+  result）；算子语义/参数表见 `docs/`。
+- **会话门面**（`dsa_rmt.pool.RmtPool`）：远端内存会话全生命周期（建链/表固化/
+  分片搬运/销毁），面向单段恒等双区布局（`[kv 区 P 块][rope 区 P 块]`）：
+
+```python
+from dsa_rmt import RmtPool
+
+pool = RmtPool(server_ip, 27000, device_id=1, n_cores=4)
+pool.create(hbm_addr, hbm_size, "build/kernel/dsa_rmt_kernel.o")   # 建链 + fatbin 装载
+pool.bind_layout(block_size=128, kv_dim=512, rope_dim=64)          # 固化块布局与地址表
+pool.scatter(src_kv, src_rope, src_blk_list, wait=True)            # 块表写（自动分片）
+pool.destroy()
+```
+
+自定义布局（块散布/多段）绕过门面，直接以原语层提交自备地址表。
+
 ## 建链
 
 两侧（算子端 client / 资源端 server）按对称公式逐核建链：

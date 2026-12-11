@@ -3,12 +3,11 @@
 ## 1. 功能概述
 
 `dsa_scatter_rmt` 将设备侧源物理块整块写入远端内存池目标块，用于池导出/换出
-（eviction），与 [dsa_gather_rmt](dsa_gather_rmt.md) 方向互为镜像（gather：远端
-→设备回源；scatter：设备→远端导出）：
+（eviction）：
 
 - **块表驱动**：拷贝清单由调用方分配器给定（`src_blk_list[i] → dst_blk_list[i]`），
   两侧均为块管理池，与 vLLM PagedAttention 的块式 KV cache 布局一致；
-- **整块单 WQE**：每块 kv/rope 双区各一条 URMA 单边写（数据面 server 零 CPU
+- **整块单 WQE**：每块 kv/rope 双区各一条 URMA 单边写（数据面对端零 CPU
   参与），无 host 中转、无 UB staging；
 - **原生多核**：块区间按核均分，每核独占通信通道，核间零依赖。
 
@@ -22,7 +21,7 @@ from dsa_rmt import npu_dsa_scatter_rmt_submit
 handle = npu_dsa_scatter_rmt_submit(
     src_kv, src_rope,            # 设备侧源物理块池（双池同块索引）
     src_blk_list, dst_blk_list,  # 拷贝清单（分配器给定）
-    rmt_mc_list,                 # [n_cores] 通道句柄表（RmtPool.mc_table）
+    rmt_mc_list,                 # [n_cores] 通道句柄表
     rmt_mc_index,                # [P_dst] 目标块→段号表
     rmt_kv_addr, rmt_rope_addr,  # [P_dst] 目标块远端基址表
 )
@@ -34,9 +33,11 @@ handle = npu_dsa_scatter_rmt_submit(
 | `src_rope` | `[P_src, block_size, 1, rope_dim]` fp16/bf16 | 源 RoPE 物理块池（`P_src`/`block_size` 与 KV 池一致） |
 | `src_blk_list` | `[N]` int32 | 源物理块表 |
 | `dst_blk_list` | `[N]` int32 | 目标物理块表（与 `src_blk_list` 逐位配对） |
-| `rmt_mc_list` | `[n_cores]` int64 | 每核通信通道句柄（`RmtPool.mc_table`）；并行核数由此推导（= 建链 `n_cores`） |
+| `rmt_mc_list` | `[n_cores]` int64 | 每核通信通道句柄；并行核数由此推导（= 建链 `n_cores`） |
 | `rmt_mc_index` | `[P_dst]` int64 | 目标块 → 远端段号 |
 | `rmt_kv_addr` / `rmt_rope_addr` | `[P_dst]` int64 | 目标块 → 远端区基址（device VA） |
+
+通道句柄表与远端地址表由远端内存会话下发（构造方式见仓库 README）。
 
 返回等待句柄 `DsaRmtOpStatus(status_addr, block_dim)`。
 
@@ -46,19 +47,6 @@ handle = npu_dsa_scatter_rmt_submit(
 torch.npu.synchronize()             # 或 poll/wait 完成后
 npu_dsa_scatter_rmt_result(handle)   # 纯读校验：完成位 + 错误码
 ```
-
-### 2.3 会话门面（恒等布局）
-
-`RmtPool` 面向单段恒等布局封装了地址表构造与分片：
-
-```python
-pool.bind_layout(block_size=128, kv_dim=512, rope_dim=64)  # [kv 区 P 块][rope 区 P 块]
-pool.scatter(src_kv, src_rope, src_blk_list, dst_blk_list=None, wait=True)
-```
-
-`dst_blk_list` 缺省与 `src_blk_list` 相同（恒等映射）；单次 launch 块数上限
-1024（防御性分片，片间等待）。自定义布局（块散布/多段）直接使用 2.1 原语提交
-自备地址表。
 
 ## 3. 寻址模型
 
@@ -79,8 +67,12 @@ seg   = rmt_mc_index[dst_blk_list[i]]      # get_handle_ref 的 channel_idx
 
 ## 4. 数据类型与对齐约束
 
-- dtype 组合与 [dsa_gather_rmt](dsa_gather_rmt.md) 相同（fp16/fp16、bf16/bf16、
-  int8/bf16）；
+| kv / rope dtype 组合 | kvElemSize / ropeElemSize |
+| --- | --- |
+| fp16 / fp16 | 2 / 2 |
+| bf16 / bf16 | 2 / 2 |
+| int8 / bf16 | 1 / 2 |
+
 - 单条记录字节数须 32B 对齐：`kv_dim * kvElemSize % 32 == 0`（rope 同构）；
 - 全部表张量连续、同 device；`src_blk_list`/`dst_blk_list` 等长 int32；
   `rmt_mc_index`/`rmt_kv_addr`/`rmt_rope_addr` 等长 int64。
@@ -109,30 +101,25 @@ seg   = rmt_mc_index[dst_blk_list[i]]      # get_handle_ref 的 channel_idx
 
 ## 7. 使用示例
 
-完整示例见 `tests/test_dsa_rmt.py`（scatter → gather round-trip 对拍，含块随机
-放置 `--perm`）。骨架：
+完整示例见 `tests/test_dsa_rmt.py`（round-trip 对拍，含块随机放置 `--perm`）。
 
 ```python
 import torch
-from dsa_rmt import RmtPool
+from dsa_rmt import npu_dsa_scatter_rmt_submit, npu_dsa_scatter_rmt_result
 
-# 1) 建会话（与 dsa_pool_server 握手建链 + fatbin 装载）
-pool = RmtPool(server_ip, 27000, device_id=1, n_cores=4)
-pool.create(hbm_addr, hbm_size, "build/kernel/dsa_rmt_kernel.o")
-
-# 2) 固化恒等块布局 + 块表导出
-pool.bind_layout(block_size=128, kv_dim=512, rope_dim=64)
-pool.scatter(src_kv, src_rope, src_blk_list, wait=True)
-
-# 3) 销毁
-pool.destroy()
+# 源池与拷贝清单由调用方构造；通道/地址表来自远端内存会话（见 README）
+h = npu_dsa_scatter_rmt_submit(
+    src_kv, src_rope, src_blk_list, dst_blk_list,
+    rmt_mc_list, rmt_mc_index, rmt_kv_addr, rmt_rope_addr)
+torch.npu.synchronize()
+npu_dsa_scatter_rmt_result(h)
 ```
 
-读回（miss 回源）用 [dsa_gather_rmt](dsa_gather_rmt.md)。
+配套读回（miss 回源）：[dsa_gather_rmt](dsa_gather_rmt.md)。
 
 ## 8. 性能特征
 
-- 单边写：server 数据面零 CPU 参与，写路径只有 client 侧 AIV；
+- 单边写：对端数据面零 CPU 参与，写路径只有 client 侧 AIV；
 - 整块单 WQE（kv = 128KB、rope = 16KB 量级）：WQE 条数比逐 token 提交少约
   两个数量级，批量缓冲满 32 WQEBB 一次 `batch_commit`，在途达 512 条自动界护
   `drain`（拷贝清单长度无上界时防 SQ/CQ 溢出），收尾一次 `drain`；

@@ -7,7 +7,7 @@ token 记录，从远端内存池批量搬回本端：
 
 - **per-token 粒度、表驱动**：源地址由两级页表（池行 → 源物理块）解析，目标地址由
   resident 页表一跳解析；
-- **URMA 单边读**：AIV 直驱远端内存（数据面 server 零 CPU 参与），GM 直写本端
+- **URMA 单边读**：AIV 直驱远端内存（数据面对端零 CPU 参与），GM 直写本端
   物理块池，无 host 中转、无 UB staging；
 - **逐记录搬运开关**：`miss_mask` 为唯一闸门，命中/非法记录零搬运；
 - **原生多核**：记录对（pair）按核均分，每核独占通信通道，核间零依赖。
@@ -28,7 +28,7 @@ handle = npu_dsa_gather_rmt_submit(
     request_pool_indices, topk_token_positions,
     resident_slots, miss_mask,                   # 记录面
     block_size, num_requests,                    # 结构参数
-    rmt_mc_list, rmt_mc_index,                   # 通道/路由表（RmtPool 提供）
+    rmt_mc_list, rmt_mc_index,                   # 通道/路由表
     rmt_kv_addr, rmt_rope_addr,
 )
 ```
@@ -45,9 +45,11 @@ handle = npu_dsa_gather_rmt_submit(
 | `miss_mask` | `[num_requests, query_count]` int32 | 搬运开关（非 0 才搬运） |
 | `block_size` | int | 物理 block 的 token 数（`>0`） |
 | `num_requests` | int | batch 行数（`>0`，须与表 dim0 一致） |
-| `rmt_mc_list` | `[n_cores]` int64 | 每核通信通道句柄（`RmtPool.mc_table`）；并行核数由此推导（= 建链 `n_cores`） |
+| `rmt_mc_list` | `[n_cores]` int64 | 每核通信通道句柄；并行核数由此推导（= 建链 `n_cores`） |
 | `rmt_mc_index` | `[P_src]` int64 | 源物理块 → 远端段号 |
 | `rmt_kv_addr` / `rmt_rope_addr` | `[P_src]` int64 | 源物理块 → 远端区基址（device VA） |
+
+通道句柄表与远端地址表由远端内存会话下发（构造方式见仓库 README）。
 
 返回等待句柄 `DsaRmtOpStatus(status_addr, block_dim)`。
 
@@ -133,35 +135,26 @@ dstKvAddr = resident_kv_cache 基址 + (dstBlk * block_size + slot % block_size)
 
 ## 7. 使用示例
 
-完整示例见 `tests/test_dsa_rmt.py`（round-trip 一致性 + golden 对拍）。骨架：
+完整示例见 `tests/test_dsa_rmt.py`（round-trip 一致性 + golden 对拍）。
 
 ```python
 import torch
-from dsa_rmt import RmtPool, npu_dsa_gather_rmt_submit, npu_dsa_gather_rmt_result
+from dsa_rmt import npu_dsa_gather_rmt_submit, npu_dsa_gather_rmt_result
 
-# 1) 建会话（含与 dsa_pool_server 的握手建链 + fatbin 装载）
-pool = RmtPool(server_ip, 27000, device_id=1, n_cores=4)
-pool.create(hbm_addr, hbm_size, "build/kernel/dsa_rmt_kernel.o")
-
-# 2) 按第 3 节公式构造表（host 端页表/地址表由池管理方下发，本例从略）
-#    ...
-
-# 3) 提交 + 校验
-h = npu_dsa_gather_rmt_submit(resident_kv, resident_rope, res_blk_table, host_blk_table,
-                              pool_indices, topk, slots, mask, 128, num_requests,
-                              pool.mc_table, route, kv_addr, rope_addr)
+# 页表/记录面由调用方构造；通道/地址表来自远端内存会话（见 README）
+h = npu_dsa_gather_rmt_submit(
+    resident_kv, resident_rope, res_blk_table, host_blk_table,
+    pool_indices, topk, slots, mask, 128, num_requests,
+    rmt_mc_list, rmt_mc_index, rmt_kv_addr, rmt_rope_addr)
 torch.npu.synchronize()
 npu_dsa_gather_rmt_result(h)
-
-# 4) 销毁（逆序清理；server 侧见 EOF 自清）
-pool.destroy()
 ```
 
-配套写入（池导出/回填）用 [dsa_scatter_rmt](dsa_scatter_rmt.md)。
+配套写入（池导出/换出）：[dsa_scatter_rmt](dsa_scatter_rmt.md)。
 
 ## 8. 性能特征
 
-- 单边读：server 数据面零 CPU 参与，读路径只有 client 侧 AIV；
+- 单边读：对端数据面零 CPU 参与，读路径只有 client 侧 AIV；
 - GM 直写：无 UB staging、无额外拷贝；
 - 批量 WQE：每 32 条 WQEBB 一次 `batch_commit`，在途达 512 条自动界护 `drain`
   （SQ/CQ 不溢出），收尾一次 `drain` 收割全部 CQE；
