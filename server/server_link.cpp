@@ -389,7 +389,7 @@ int RmtServerLink::ServeSession(int connFd)
             lastStatuses.fill(-99);
             for (int i = 0; i < 120 && !sref->released; ++i) {  // 120s 窗口 @1s
                 const uint32_t n = sref->nCores;
-                const int r = fnChannelGetStatus(sref->channels.data(), n, statuses.data());
+                const int r = fnChannelGetStatus(sref->channels, n, statuses.data());
                 bool anyFlip = false;
                 bool allReady = true;
                 bool anyTerminal = false;
