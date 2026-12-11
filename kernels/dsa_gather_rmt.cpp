@@ -10,6 +10,9 @@
  * 搬运：asc::asccomm<UB_CTP> 批量 read_nbi（单 SGE WQE = 1 WQEBB，批量缓冲满 32 条
  * batch_commit，在途达 512 条界护 Drain，收尾一次 Drain）。kv 与 rope 共用同一 handle
  * （单流提交，CQE 顺序自洽）。
+ * 解析加速：小表（池索引/两级页表/路由表）整表常驻 UB，大表（topk/slots/mask）
+ * 分块双缓冲预取（MTE2 搬入与解析重叠）；表基址非 32B 对齐或总量超 UB 预算
+ * （192KB）时回退 GM 直读。
  * 多核：pair（req_id × query_id）按核均分（尾核 +1），核间零依赖；每核一条
  * multi_channel_handle（独立 Jetty/SQ，核间提交物理隔离），核内按源物理块所在段
  * get_handle_ref(channelIdx) 路由。表入参可靠性（rmtMultiChannels 长度 = blockDim、

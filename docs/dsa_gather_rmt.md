@@ -156,6 +156,9 @@ npu_dsa_gather_rmt_result(h)
 
 - 单边读：对端数据面零 CPU 参与，读路径只有 client 侧 AIV；
 - GM 直写：无 UB staging、无额外拷贝；
+- 表解析 UB 化：小表（池索引/两级页表/路由表）整表常驻 UB，大表
+  （topk/slots/mask）按 1024 对分块双缓冲预取，MTE2 搬入与解析重叠；
+  表基址非 32B 对齐或总量超 UB 预算（192KB）时自动回退 GM 直读路径；
 - 批量 WQE：每 32 条 WQEBB 一次 `batch_commit`，在途达 512 条自动界护 `drain`
   （SQ/CQ 不溢出），收尾一次 `drain` 收割全部 CQE；
 - 同 pair 的 kv/rope 共用单通道单流，CQE 顺序自洽。
