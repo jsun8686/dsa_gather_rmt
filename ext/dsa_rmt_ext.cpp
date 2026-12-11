@@ -2,12 +2,12 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
  * DSA remote-memory operators is licensed under Mulan PSL v2.
  * dsa_rmt 单一 pybind 模块：
- *   - client 建链（样例15 方式：n_cores 同 EID 独立 endpoint + 逐核注册 +
- *     逐核 make_multi_channel_handle，通道 port=base+g / 名 tag[_c<g>] 与 server 对称）；
+ *   - client 建链（n_cores 同 EID 独立 endpoint + 逐核注册 + 逐核
+ *     make_multi_channel_handle，通道 port=base+g / 名 tag[_c<g>] 与 server 对称）；
  *   - 算子提交绑定（host 层 GatherSubmit/ScatterSubmit + 状态页池原语）。
  *
  * 会话生命周期：link() 建立的 TCP 连接保持至 destroy_link()（服务端以 EOF 判会话
- * 结束）；销毁逆序（样例15 纪律）：multi_channel 句柄 → MemUnreg×nCores →
+ * 结束）；销毁按建链逆序：multi_channel 句柄 → MemUnreg×nCores →
  * EndpointDestroy×nCores → 关连接。
  */
 
@@ -475,7 +475,7 @@ void OpsScatterSubmit(uint64_t mcTbl, uint64_t segBaseTbl, uint32_t perLayerSegR
 
 PYBIND11_MODULE(_dsa_rmt, m)
 {
-    m.doc() = "dsa_rmt: client link (sample-15 style per-core channels) + gather/scatter operators";
+    m.doc() = "dsa_rmt: per-core channel link + gather/scatter remote-memory operators";
     // 建链
     m.def("init", &CliInit, py::arg("device_id"), py::arg("rootinfo") = "/etc/hccl_rootinfo.json",
           py::arg("acl_lib") = "libascendcl.so", py::arg("hcomm_lib") = "libhcomm.so", py::arg("n_cores") = 1);

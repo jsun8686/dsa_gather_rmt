@@ -1,7 +1,7 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
  * DSA remote-memory operators is licensed under Mulan PSL v2.
- * 建链配方与启动握手协议（client ext 与 server 共用；样例15 方式的单对退化）。
+ * 建链配方与启动握手协议（client ext 与 server 共用，单对拓扑）。
  *
  * 配方（两侧对称公式生成，无需带外交换端口/名字）：
  *   - 两侧各建 nCores 个同 EID 独立 endpoint：ep[g]（Jetty/SQ 随 endpoint 隔离）；
@@ -23,14 +23,14 @@
 
 #include <cstdint>
 
-constexpr uint32_t DSA_RMT_MAX_CORES = 48;      // 逐核通道数上限（对齐样例15 MAX_CORES）
+constexpr uint32_t DSA_RMT_MAX_CORES = 48;      // 逐核通道数上限（hcomm 单进程通道配额内）
 constexpr uint32_t DSA_RMT_MAGIC = 0x44534D52u; // "DSMR"
 constexpr uint32_t DSA_RMT_VERSION = 1u;
 constexpr uint32_t DSA_RMT_EP_DESC_BUF = 160;   // ≥ sizeof(EndpointDesc)（server 侧静态断言锚定）
 constexpr uint32_t DSA_RMT_MEM_DESC_MAX = 1024;
 constexpr uint32_t DSA_RMT_TAG_MAX = 64;
 
-// 通道端口：portBase + 核号（单对拓扑，样例15 pair*cores+g 公式的退化）
+// 通道端口：portBase + 核号（端口与通道名的生成公式两侧对称，无需带外协商）
 constexpr uint16_t DsaRmtChannelPort(uint16_t portBase, uint32_t g)
 {
     return static_cast<uint16_t>(portBase + g);

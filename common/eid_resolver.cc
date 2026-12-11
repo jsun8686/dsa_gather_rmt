@@ -1,7 +1,8 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
- * KV offload prototype is licensed under Mulan PSL v2.
- * EID 自动获取实现（移植自 aiv_urma_poc host/poc_eid.cpp）�? */
+ * DSA remote-memory operators is licensed under Mulan PSL v2.
+ * EID 解析实现：解析 rootinfo（hccl_rootinfo.json），取指定物理设备对应的 EID。
+ */
 
 #include "eid_resolver.h"
 
@@ -67,14 +68,17 @@ std::string DsaRmtEidToString(const std::array<uint8_t, DSA_RMT_EID_LEN> &eid)
     return s;
 }
 
-int DsaRmtResolveEid(const std::string &rootinfoPath, uint32_t phyDeviceId, std::array<uint8_t, DSA_RMT_EID_LEN> &eid)
+int DsaRmtResolveEid(const std::string &rootinfoPath, uint32_t phyDeviceId,
+                     std::array<uint8_t, DSA_RMT_EID_LEN> &eid)
 {
     eid.fill(0);
 
-    // rootinfo 简化解析。结构（hccl_rootinfo.json）：
+    // rootinfo 结构（hccl_rootinfo.json）：
     //   ... "rank_list":[{ "device_id":N, "level_list":[{ "rank_addr_list":[
     //       {"addr_type":"EID","addr":"<32hex>", ...}]}]}]
-    // 解析策略：按 "device_id" 切块，取值等�?phyDeviceId 的块内第一�?addr_type �?EID �?addr�?    const std::string text = ReadFile(rootinfoPath);
+    // 解析策略：按 "device_id" 切块，取值等于 phyDeviceId 的块内第一个
+    // addr_type 为 EID 的 addr。
+    const std::string text = ReadFile(rootinfoPath);
     if (text.empty()) {
         printf("[dsa_rmt][ERROR] rootinfo not readable: %s\n", rootinfoPath.c_str());
         return -1;
@@ -102,13 +106,15 @@ int DsaRmtResolveEid(const std::string &rootinfoPath, uint32_t phyDeviceId, std:
             pos = colon;
             continue;
         }
-        // 块范围：从当�?device_id 到下一�?device_id（或串尾�?        const size_t next = text.find(devKey, v);
+        // 块范围：从当前 device_id 到下一个 device_id（或串尾）
+        const size_t next = text.find(devKey, v);
         const size_t blockEnd = (next == std::string::npos) ? text.size() : next;
         if (devId == phyDeviceId) {
             const std::string block = text.substr(v, blockEnd - v);
             const size_t eidMark = block.find("\"EID\"");
             if (eidMark == std::string::npos) {
-                printf("[dsa_rmt][ERROR] device_id %u found in rootinfo but no EID addr in its block\n", phyDeviceId);
+                printf("[dsa_rmt][ERROR] device_id %u found in rootinfo but no EID addr in its block\n",
+                       phyDeviceId);
                 return -1;
             }
             const size_t addrKey = block.find("\"addr\"", eidMark);

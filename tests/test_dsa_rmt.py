@@ -145,7 +145,7 @@ def build_layout(case, dev):
         gslot = torch.arange(f_blk, dtype=torch.int64)
     else:
         gslot = perm.detach().to("cpu", torch.int64)
-    route = (gslot // f_blk).to(dev)  # 单段恒 0（多段退化；保留表语义）
+    route = (gslot // f_blk).to(dev)  # 单段布局恒 0（保留表语义）
     slot = (gslot % f_blk).to(dev)
 
     blk_kv_bytes = BLOCK_SIZE * KV_DIM * 2

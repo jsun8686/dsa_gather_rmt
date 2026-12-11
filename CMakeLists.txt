@@ -39,7 +39,7 @@ if(_TARGET STREQUAL "kernel" OR _TARGET STREQUAL "all")
         message(FATAL_ERROR "ASCEND_HOME_PATH not set, please source CANN set_env.sh first (kernel target)")
     endif()
     # 先定格 CANN 根为普通变量：CANN 的 ascendc.cmake 在 include 过程中会改写
-    # ENV{ASCEND_HOME_PATH}（实测 include 后 $ENV 展开的 EXISTS 判假），此后只引用 ${CANN_ROOT}
+    # ENV{ASCEND_HOME_PATH}（include 后 $ENV 展开的 EXISTS 判假），此后只引用 ${CANN_ROOT}
     set(CANN_ROOT "$ENV{ASCEND_HOME_PATH}")
     if(NOT DEFINED SOC_VERSION)
         set(SOC_VERSION "ascend950pr_9599" CACHE STRING "SoC version for ascendc fatbin build")
@@ -60,8 +60,9 @@ if(_TARGET STREQUAL "kernel" OR _TARGET STREQUAL "all")
     # asccomm 唯一来源：CANN 标准落位（对齐官方 asc-comm scripts/package/build_package.sh 布局）——
     #   $ASCEND_HOME_PATH/asc/include/comm_api/aicore/asccomm（公共头）
     #   $ASCEND_HOME_PATH/asc/impl/comm_api/aicore/asccomm（impl 树）
-    # 注意：impl 树须含通道计数器 flush 修复（跨内核复用批量句柄的契约，见 asc-comm
-    # asccomm_aiv_urma.h batch_commit 的 cache_write_through），否则连续内核静默丢 WQE。
+    # 注意：impl 树须为含通道计数器 write-through 修复的版本（跨内核复用批量句柄时，
+    # batch_commit 回写的 sqHead/cqHead 需 cache_write_through 刷出，否则连续内核
+    # 会读到陈旧通道状态而静默丢弃 WQE）。
     set(ASCCOMM_INC "${CANN_ROOT}/asc/include/comm_api/aicore")
     if(NOT EXISTS "${ASCCOMM_INC}/asccomm/asccomm.h")
         message(FATAL_ERROR "asccomm/asccomm.h not found: ${ASCCOMM_INC}/asccomm/asccomm.h\n"

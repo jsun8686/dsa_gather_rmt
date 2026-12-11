@@ -15,7 +15,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <arpa/inet.h>
-#include "poc_securec_shim.h"  // PoC adaptation: original is <securec.h>
+#include "securec_shim.h"  // <securec.h> 的最小替代（无 CANN securec 环境编译）
 
 #ifdef __cplusplus
 extern "C" {

@@ -41,8 +41,8 @@ struct DsaScatterRmtArgs {
 };
 
 // ── dsa_gather_rmt（批量读）：miss 记录回源，表驱动双区（kv/rope）───────
-// 语义基准（vllm-ascend dsa_gather）：miss_mask 唯一闸门 + pool_entry 两跳源
-// 寻址 + req_id 一跳目标寻址 + 三层校验（索引非负/逻辑块不越表宽/物理块不越池）。
+// miss_mask 唯一闸门 + pool_entry 两跳源寻址 + slot 一跳目标寻址
+// + 三层校验（索引非负/逻辑块不越表宽/物理块不越池）。
 struct DsaGatherRmtArgs {
     uint64_t residentKv;         // [P_dst, BS, 1, kvDim] 目标 KV 物理块池（原地写）
     uint64_t residentRope;       // [P_dst, BS, 1, ropeDim] 目标 RoPE 物理块池

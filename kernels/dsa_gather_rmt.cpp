@@ -1,45 +1,49 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
  * DSA remote-memory operators is licensed under Mulan PSL v2.
- * dsa_gather_rmt：DSA miss 记录回源（远端池批量读，纯远端无本地分支）。
+ * dsa_gather_rmt：批量回源读。按 miss_mask 逐记录从远端内存池读取 per-token 的
+ * KV/RoPE 向量，直写本端 resident 物理块池（URMA GM 直写，无 UB staging、无 host 中转）。
  *
- * 语义基准：vllm-ascend dsa_gather——miss_mask 唯一闸门（命中/padding 零搬运）
- * + pool_entry 两跳源寻址（batch 行→稳定池行→源物理块）+ req_id 一跳目标寻址
- * + 三层校验（索引非负/逻辑块不越表宽/物理块不越池，全在 AIV 上，不回 CPU）。
- *
- * 搬运：asc::asccomm<UB_CTP> 批量 read_nbi（单 SGE WQE = 1 WQEBB[64B]，批量缓冲
- * 达 32 WQEBB 提交，在途达 512 界护 Drain，收尾单次 Drain）。无 UB staging（GM 直写）。
- * 并行：pair（req_id×query_id）按核均分（尾核 +1），核间零依赖；每核一条
- * multi_channel_handle（host 在每核独立 endpoint 上创建）——核间提交物理隔离；
- * 核内经 get_handle_ref(channelIdx) 按源块所在段路由逻辑通道。表入参可靠性
- * （rmtMultiChannels 长度 = blockDim、rmtChannelIdx ∈ [0, 段数)）由 host 侧
- * 全量校验保证；越界由 impl get_handle_ref 的 channel_idx 硬检查兜底。
- *
- * 错误码：0x2xx=kv 追加（xx=pair 低位，[16:24]=ret）、0x3xx=rope 追加、
- * 0x4xx=batch_commit、0x5xx=drain（[16:24]=ret）。
+ * 寻址：源 = pool_entry 两跳（batch 行 → 稳定池行 → 源物理块），目标 = slot 一跳
+ * （batch 行 → 目标物理块）。合法性三层校验（索引非负 / 逻辑块不越表宽 / 物理块不越池）
+ * 加 miss_mask 唯一闸门，全部在 AIV 上完成：非法或未 miss 的 pair 零搬运、不报错。
+ * 搬运：asc::asccomm<UB_CTP> 批量 read_nbi（单 SGE WQE = 1 WQEBB，批量缓冲满 32 条
+ * batch_commit，在途达 512 条界护 Drain，收尾一次 Drain）。kv 与 rope 共用同一 handle
+ * （单流提交，CQE 顺序自洽）。
+ * 多核：pair（req_id × query_id）按核均分（尾核 +1），核间零依赖；每核一条
+ * multi_channel_handle（独立 Jetty/SQ，核间提交物理隔离），核内按源物理块所在段
+ * get_handle_ref(channelIdx) 路由。表入参可靠性（rmtMultiChannels 长度 = blockDim、
+ * rmtChannelIdx ∈ [0, 段数)）由 host 层校验保证；越界由 impl get_handle_ref 的
+ * channel_idx >= channel_num 硬检查兜底。
+ * 错误码：0x2xx=kv 追加（[16:24]=通信库返回码）、0x3xx=rope 追加、0x4xx=batch_commit、
+ *        0x5xx=drain（[16:24]=通信库返回码）。状态页协议见 common/dsa_rmt_types.h。
  */
 
-#include "kvc_common.h"
+#include "kernel_common.h"
 
 namespace {
 
-constexpr uint32_t GATHER_BATCH_BUF_SIZE = 2048; // WQE 准备缓冲（字节），须小于 SQ 容量
-                                               //（impl 默认 jetty sqDepth=8192）；32B 对齐
-constexpr uint32_t GATHER_BATCH_WQEBB_LIMIT = GATHER_BATCH_BUF_SIZE / 64; // 单批提交上限
-                                               //（单 SGE 批量 WQE 恰 1 WQEBB）
-constexpr uint32_t GATHER_BATCH_DRAIN_LIMIT = 512; // 已提交未 Drain 在途阈值（界护，
-                                               // 在途上限 512+32；正常分档永不触发）
+constexpr uint32_t DSA_RMT_BATCH_BUF_SIZE = 2048; // WQE 准备缓冲（字节），须小于 SQ 容量（impl 默认
+                                                  // jetty sqDepth=8192，WQEBB 口径更宽）；32B 对齐
+constexpr uint32_t DSA_RMT_BATCH_WQEBB_LIMIT = DSA_RMT_BATCH_BUF_SIZE / 64; // 单批提交 WQEBB 上限；
+                                                  // 单 SGE 批量 WQE 恰 1 WQEBB，追加计数达限即 commit
+constexpr uint32_t DSA_RMT_BATCH_DRAIN_LIMIT = 512; // 已提交未 Drain 的在途 WQEBB 阈值（触发即
+                                                  // Drain，在途上限 512+32）。impl 契约"多批 commit
+                                                  // 后一次 Drain 由调用方保证 SQ/CQ 不溢出"——
+                                                  // BatchCommit 只查单批 < sqDepth 不查累积在途；
+                                                  // 界住单核极端集中分布，正常分档永不触发
 
 // pair 解析结果：校验通过且 miss 时填充，调用方据此追加批量读
 struct RmtPairInfo {
-    int64_t channelIdx;    // 源块所在段号（rmtChannelIdx[srcBlk]）
+    int64_t channelIdx;    // 源块所在段号（rmtChannelIdx[srcBlk]，get_handle_ref 的 channel_idx）
     uint64_t dstKvOff;     // resident KV 池内目标偏移（字节）
     uint64_t dstRopeOff;   // resident RoPE 池内目标偏移（字节）
     GM_ADDR srcKv;         // 远端 kv 区源地址
     GM_ADDR srcRope;       // 远端 rope 区源地址
 };
 
-// 三层校验 + miss 闸门；返回 false 表示本 pair 不搬运
+// 三层校验 + miss 闸门；返回 false 表示本 pair 不搬运。
+// reqId 由 pair 除取（AIV 无硬件除法，软件除相对 RDMA 搬运可忽略）。
 static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint64_t pair, RmtPairInfo &out)
 {
     __gm__ int32_t *poolIdx = reinterpret_cast<__gm__ int32_t *>(args->requestPoolIndices);
@@ -78,7 +82,7 @@ static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint6
     }
     const uint64_t kvRecBytes = static_cast<uint64_t>(args->kvDim) * args->kvElemSize;
     const uint64_t ropeRecBytes = static_cast<uint64_t>(args->ropeDim) * args->ropeElemSize;
-    out.channelIdx = chIdxTbl[srcBlk];
+    out.channelIdx = chIdxTbl[srcBlk];  // 值域由 host 校验保证（[0, 段数)），impl 兜底硬检查
     out.dstKvOff = (static_cast<uint64_t>(dstBlk) * bs + dstOff) * kvRecBytes;
     out.dstRopeOff = (static_cast<uint64_t>(dstBlk) * bs + dstOff) * ropeRecBytes;
     out.srcKv = reinterpret_cast<GM_ADDR>(kvAddrTbl[srcBlk] + static_cast<int64_t>(srcOff) * kvRecBytes);
@@ -87,13 +91,13 @@ static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint6
 }
 
 // 追加闸门：每 WQEBB 计 1（kv/rope 各自追加后各调一次），达 32 提交、在途达 512 Drain。
-// 返回 0 成功；非 0 为通信库返回码，stage=1 提交失败 / 2 Drain 失败。
+// 返回 0 成功；非 0 为通信库返回码，stage=1 提交失败 / 2 Drain 失败（调用方据此分段编码错误码）。
 template <typename BH>
 static __aicore__ inline int32_t RmtAppendGate(asc::asccomm<asc::COMM_PROTOCOL_UB_CTP> &ac, BH &bh,
                                                uint32_t &pending, uint32_t &committed, int32_t &stage)
 {
     stage = 0;
-    if (++pending != GATHER_BATCH_WQEBB_LIMIT) {
+    if (++pending != DSA_RMT_BATCH_WQEBB_LIMIT) {
         return asc::HCOMM_SUCCESS;
     }
     int32_t ret = ac.batch_commit(bh);
@@ -102,8 +106,8 @@ static __aicore__ inline int32_t RmtAppendGate(asc::asccomm<asc::COMM_PROTOCOL_U
         return ret;
     }
     pending = 0;
-    committed += GATHER_BATCH_WQEBB_LIMIT;
-    if (committed >= GATHER_BATCH_DRAIN_LIMIT) {  // 在途界护（此时 preSqCnt==0，满足 Drain 前置）
+    committed += DSA_RMT_BATCH_WQEBB_LIMIT;
+    if (committed >= DSA_RMT_BATCH_DRAIN_LIMIT) {  // 在途界护（此时 preSqCnt==0，满足 Drain 前置）
         ret = ac.drain(bh);
         if (ret != asc::HCOMM_SUCCESS) {
             stage = 2;
@@ -116,6 +120,10 @@ static __aicore__ inline int32_t RmtAppendGate(asc::asccomm<asc::COMM_PROTOCOL_U
 
 }  // namespace
 
+// fatbin 纯设备编译（ascendc_fatbin_library）无 auto-gen 包装：host 层将参数结构体按字节
+// memcpy 进参数块后 aclrtLaunchKernelWithHostArgs 下发，内核实参即参数块本身（不是指向
+// 参数块的 GM 指针）。故入口签名与 DsaGatherRmtArgs 字段顺序/类型严格一致（尾置 reserved
+// 不参与签名），体内重组为结构体后使用。
 extern "C" __global__ __aicore__ void dsa_gather_rmt(
     uint64_t residentKv, uint64_t residentRope, uint64_t residentBlockTable, uint64_t hostBlockTable,
     uint64_t requestPoolIndices, uint64_t topkTokenPositions, uint64_t residentSlots, uint64_t missMask,
@@ -161,8 +169,7 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
     const uint64_t pairsPerCore = pairCount / coreCount;
     const uint64_t tailCores = pairCount % coreCount;
     const uint64_t corePairCount = pairsPerCore + (coreId < tailCores ? 1 : 0);
-    const uint64_t pairBegin =
-        static_cast<uint64_t>(coreId) * pairsPerCore + (coreId < tailCores ? coreId : tailCores);
+    const uint64_t pairBegin = static_cast<uint64_t>(coreId) * pairsPerCore + (coreId < tailCores ? coreId : tailCores);
     const uint64_t pairEnd = pairBegin + corePairCount;
 
     __gm__ uint8_t *resKvGm = reinterpret_cast<__gm__ uint8_t *>(args->residentKv);
@@ -172,20 +179,22 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
     const uint64_t kvRecBytes = static_cast<uint64_t>(args->kvDim) * args->kvElemSize;
     const uint64_t ropeRecBytes = static_cast<uint64_t>(args->ropeDim) * args->ropeElemSize;
 
-    if (pairBegin >= pairEnd) {  // 无任务：不触碰句柄直接成功收尾
+    if (pairBegin >= pairEnd) {  // 无任务：不触碰句柄直接成功收尾（空批 make_batch_handle 无意义）
         DsaRmtStatusSet(w, 1, 0);
         DsaRmtStatusFinish(w, 0);
         DsaRmtKernelEpilogue();
         return;
     }
 
+    // 每核一条 multi_channel_handle（独立 Jetty/SQ）；get_handle_ref 的 channel_idx =
+    // 源块所在段号。批量接口无需 asccomm_init。
     const asc::multi_channel_handle mc = static_cast<asc::multi_channel_handle>(mcTbl[coreId]);
-    __ubuf__ uint8_t batchBuf[GATHER_BATCH_BUF_SIZE];
+    __ubuf__ uint8_t batchBuf[DSA_RMT_BATCH_BUF_SIZE];
     asc::asccomm<asc::COMM_PROTOCOL_UB_CTP> asccomm;
-    auto bh = asccomm.make_batch_handle(mc, batchBuf, GATHER_BATCH_BUF_SIZE);
-    uint32_t pending = 0;    // 批量缓冲内未提交的 WQEBB
-    uint32_t committed = 0;  // 已提交未 Drain 的在途 WQEBB
-    uint64_t copied = 0;     // 本核搬运 record 数（word1）
+    auto bh = asccomm.make_batch_handle(mc, batchBuf, DSA_RMT_BATCH_BUF_SIZE);
+    uint32_t pending = 0;    // UB 准备缓冲内未提交的 WQEBB（每 read_nbi 追加 1 WQEBB：kv/rope 各计）
+    uint32_t committed = 0;  // 已提交未 Drain 的在途 WQEBB（阈值触发即 Drain，防 SQ/CQ 溢出）
+    uint64_t copied = 0;
 
     for (uint64_t pair = pairBegin; pair < pairEnd; ++pair) {
         RmtPairInfo rp;
@@ -194,9 +203,10 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
         }
         const uint32_t channelIdx = static_cast<uint32_t>(rp.channelIdx);
 
+        // kv：get_handle_ref 选段（逻辑通道 + 远端注册区），read_nbi 立即追加进批量缓冲
         auto &kvRef = asccomm.get_handle_ref(bh, channelIdx, rp.srcKv);
         int32_t ret = asccomm.read_nbi(kvRef, reinterpret_cast<GM_ADDR>(resKvGm + rp.dstKvOff), rp.srcKv,
-                                        static_cast<uint32_t>(kvRecBytes));
+                                       static_cast<uint32_t>(kvRecBytes));
         if (ret != asc::HCOMM_SUCCESS) {
             DsaRmtStatusFinish(w, 0x200 + (pair & 0xFF) + (static_cast<uint64_t>(ret) << 16));
             DsaRmtKernelEpilogue();
@@ -209,10 +219,10 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
             DsaRmtKernelEpilogue();
             return;
         }
-        if (ropeRecBytes > 0) {  // rope 与 kv 同 handle 同流（单 handle 无快照冲突）
+        if (ropeRecBytes > 0) {  // rope 与 kv 同流同 handle（单流提交，无分相）
             auto &ropeRef = asccomm.get_handle_ref(bh, channelIdx, rp.srcRope);
             ret = asccomm.read_nbi(ropeRef, reinterpret_cast<GM_ADDR>(resRopeGm + rp.dstRopeOff), rp.srcRope,
-                                    static_cast<uint32_t>(ropeRecBytes));
+                                   static_cast<uint32_t>(ropeRecBytes));
             if (ret != asc::HCOMM_SUCCESS) {
                 DsaRmtStatusFinish(w, 0x300 + (pair & 0xFF) + (static_cast<uint64_t>(ret) << 16));
                 DsaRmtKernelEpilogue();
@@ -235,8 +245,8 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
             return;
         }
     }
-    DsaRmtStatusSet(w, 1, copied);
-    int32_t ret = asccomm.drain(bh);  // 单 handle 单次收尾 Drain
+    DsaRmtStatusSet(w, 1, copied);  // word1 = 本核搬运 record 数
+    int32_t ret = asccomm.drain(bh);  // 单 handle 单次收尾 Drain（kv/rope 同流，CQE 顺序自洽）
     if (ret != asc::HCOMM_SUCCESS) {
         DsaRmtStatusFinish(w, 0x500 + (static_cast<uint64_t>(ret) & 0xFFFFFF));
         DsaRmtKernelEpilogue();

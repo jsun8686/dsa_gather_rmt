@@ -1,41 +1,49 @@
-# dsa_gather_rmt — DSA 远端内存算子
+# dsa_rmt — DSA 远端内存算子库
 
-从 kv_offload_proto 原型抽离的两个独立算子（AIV 直驱 URMA 批量接口）：
+dsa_rmt 提供两个跨 NPU 设备的远端内存搬运算子，基于 AIV 直驱 URMA 批量通信接口
+（asc-comm asccomm），数据面单边直达（无 host 中转、无 UB staging）：
 
-- **dsa_gather_rmt**：DSA miss 记录回源（远端池批量读，表驱动 kv/rope 双区，
-  per-token 粒度，pair 按核均分原生多核）
-- **dsa_scatter_rmt**：本地 HBM 行流 → 远端段（批量写，行→段核内路由，行区间
-  按核均分）
+- **dsa_gather_rmt**：DSA miss 记录回源。按表驱动从远端内存池批量读取 per-token 的
+  KV/RoPE 向量，直写本端 resident 物理块池。
+- **dsa_scatter_rmt**：批量行流写。将本地 HBM 行流按条带路由写入远端内存段。
+
+算子详细说明（接口、寻址模型、约束、错误码）见 `docs/`：
+
+- [docs/dsa_gather_rmt.md](docs/dsa_gather_rmt.md)
+- [docs/dsa_scatter_rmt.md](docs/dsa_scatter_rmt.md)
 
 ## 布局
 
 ```
 common/    算子 ABI（dsa_rmt_types.h）+ 建链配方/握手协议（dsa_rmt_link.h）+ EID 解析 + hcomm API 头
-kernels/   AIV fatbin（dsa_gather_rmt.cpp / dsa_scatter_rmt.cpp + kvc_common.h）
+kernels/   AIV fatbin（dsa_gather_rmt.cpp / dsa_scatter_rmt.cpp + kernel_common.h）
 host/      算子启动器（aclrt dlsym + HostArgs launch + 状态页）+ 提交层（校验/launch）
 server/    dsa_pool_server：极简远端内存 peer（HBM 段 + 建链，无池管理/无命令协议）
 ext/       dsa_rmt_ext._dsa_rmt：client 建链 + 算子 pybind 绑定（单模块）
 python/    dsa_rmt 包：torch 两件套原语（ops.py）+ RmtPool 会话门面（pool.py）
 tests/     test_dsa_rmt.py：round-trip 一致性 + eager/graph 性能 + 多核矩阵
+docs/      算子文档
 ```
 
-## 建链（样例15 方式，单对退化）
+## 建链
+
+两侧（算子端 client / 资源端 server）按对称公式逐核建链：
 
 - 两侧各建 `n_cores` 个同 EID 独立 endpoint（Jetty/SQ 随 endpoint 隔离，核间并发
   提交物理隔离）；
 - 通道 g = `server.ep[g] ↔ client.ep[g]`，**port = base+g**、**名 = tag[_c\<g\>]**
-  （两侧对称公式生成）；
+  （两侧对称公式生成，无需带外协商）；
 - **内存注册对称**：两侧各在 `ep[g]` 上注册 1 块内存（exchangeAllMems 握手要求
-  两侧注册计数相等——非对称会报 BUFFER count mismatch）；
+  两侧注册计数相等——非对称注册计数会导致建链失败）；
 - 会话 = 一次 TCP 握手（Hello/Welcome），连接保活至客户端销毁（server 见 EOF
   自清、可继续服务下一个客户端）。
 
 ## 构建（NPU 机，先 source CANN set_env.sh）
 
 前置：`$ASCEND_HOME_PATH` 按标准布局放置 asccomm 两棵头树（对齐
-asc-comm `scripts/package/build_package.sh`），且 impl 树含通道计数器 flush 修复
-（asc-comm `asccomm_aiv_urma.h` batch_commit 的 `cache_write_through`——跨内核
-复用批量句柄的契约，缺失时连续内核静默丢 WQE）。
+asc-comm `scripts/package/build_package.sh`），且 impl 树为含通道计数器
+write-through 修复的版本（跨内核复用批量句柄时，batch_commit 回写的通道计数器
+需 cache flush 刷出，否则连续内核可能静默丢失 WQE）。
 
 ```bash
 ./build.sh all          # server + ext + kernel

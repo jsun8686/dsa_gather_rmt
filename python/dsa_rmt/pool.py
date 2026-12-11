@@ -4,11 +4,11 @@
 
   create   —— mem_reg（逐核对称注册）→ link（握手 + 逐核通道）→ ops_init（fatbin
               显式链）→ 常驻 device 表固化（mc_table / seg_base_table）
-  scatter  —— 行流分片写（单次 launch 行数上限保护，片间平移 src 基址 + 片间等待）
+  scatter  —— 行流分片写（单次 launch 行数上限保护，片间偏移 src 基址 + 片间等待）
   wait     —— 状态页轮询（超时 + 错误码）
   destroy  —— 逆序清理（mc → unreg → endpoints → 关会话连接；server 见 EOF 自清）
 
-布局约定（调用方契约）：远端段为单段行流（node_num=1，行交错退化），段内两区
+布局约定（调用方契约）：远端段为单段行流（node_num=1），段内两区
 （kv 大区 + rope 大区）由调用方按行流排布并自行计算 gather 地址表；本门面只负责
 通道/表/搬运，不感知业务布局。
 """
@@ -116,7 +116,7 @@ class RmtPool:
         """行流写（row_lo 起的 row_cnt 行 × layer_num 层；分片串行）。
 
         分片：单次 launch 行数上限 512（SQ 深度保护）；内核源寻址相对本片首行，
-        片间平移 src 基址；每片独立 launch + wait 后再发下一片。
+        片间偏移 src 基址；每片独立 launch + wait 后再发下一片。
         返回最后一片 status 基址（已 wait；再 wait 无害——槽已终态）。
         """
         self._check_created()
@@ -129,7 +129,7 @@ class RmtPool:
         st = 0
         for sub_lo in range(0, row_cnt, chunk):
             sub_cnt = min(chunk, row_cnt - sub_lo)
-            sub_src = _ptr(src) + sub_lo * row_bytes  # 片间平移 src 基址（内核相对寻址）
+            sub_src = _ptr(src) + sub_lo * row_bytes  # 片间偏移 src 基址（内核相对寻址）
             st = self._scatter_once(sub_src, row_lo + sub_lo, sub_cnt, row_bytes, block_dim, layer_num,
                                     src_layer_stride)
             self.wait(st, block_dim=block_dim)
@@ -138,7 +138,7 @@ class RmtPool:
     def _scatter_once(self, src, row_lo, row_cnt, row_bytes, block_dim, layer_num, src_layer_stride):
         status = self.next_status(block_dim)
         stream = torch.npu.current_stream().npu_stream
-        # 单段退化：node_num=1 / per_layer_seg_rows=row_cnt / stripe_rows=1
+        # 单段布局：node_num=1 / per_layer_seg_rows=row_cnt / stripe_rows=1
         # （多段/多层语义经 layer_num×src_layer_stride 保留）
         _dsa_rmt.scatter_submit(self.mc_table.data_ptr(), self.seg_base_table.data_ptr(),
                                 int(row_cnt), row_bytes, int(row_lo), int(row_cnt), int(layer_num),

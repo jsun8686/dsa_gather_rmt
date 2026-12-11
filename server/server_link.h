@@ -1,7 +1,7 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
  * DSA remote-memory operators is licensed under Mulan PSL v2.
- * 远端内存 peer 的建链服务（server 侧，样例15 方式的单对形态）：
+ * 远端内存 peer 的建链服务（server 侧，单对拓扑）：
  *   - 常驻一段 HBM（aclrtMalloc，2MB 对齐）；
  *   - 每个客户端会话按 Hello.nCores 建 per-core endpoint（同 EID），把段在各
  *     ep[g] 上各注册一次（与 client 的逐核注册对称——exchangeAllMems 握手

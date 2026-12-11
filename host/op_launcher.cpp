@@ -1,8 +1,8 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
  * DSA remote-memory operators is licensed under Mulan PSL v2.
- * 算子启动器实现：方案与 PoC 一致（aclrt dlsym + aclrtBinaryLoadFromFile +
- * aclrtLaunchKernelWithHostArgs）。本文件不依赖 pybind（GIL 由 ext 绑定层管理）。
+ * 算子启动器实现：aclrt dlsym + aclrtBinaryLoadFromFile +
+ * aclrtLaunchKernelWithHostArgs。本文件不依赖 pybind（GIL 由 ext 绑定层管理）。
  */
 
 #include "op_launcher.h"

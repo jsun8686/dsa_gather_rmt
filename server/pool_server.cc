@@ -1,7 +1,7 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
  * DSA remote-memory operators is licensed under Mulan PSL v2.
- * dsa_pool_server：极简远端内存 peer（持 HBM 段 + 样例15 方式建链，无池管理/
+ * dsa_pool_server：极简远端内存 peer（持 HBM 段 + 逐核对称建链，无池管理/
  * 无命令协议）。一个客户端会话由一次 TCP 握手承载，EOF 结束后可继续服务下一个。
  *
  * 用法：
