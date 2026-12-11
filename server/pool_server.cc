@@ -1,0 +1,132 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+ * DSA remote-memory operators is licensed under Mulan PSL v2.
+ * dsa_pool_server：极简远端内存 peer（持 HBM 段 + 样例15 方式建链，无池管理/
+ * 无命令协议）。一个客户端会话由一次 TCP 握手承载，EOF 结束后可继续服务下一个。
+ *
+ * 用法：
+ *   dsa_pool_server --device <id> --seg-mb <size> [--ctrl-port 27000]
+ *                   [--port-base 60001] [--tag dsa_rmt] [--acl-lib ...] [--hcomm-lib ...]
+ *                   [--rootinfo /etc/hccl_rootinfo.json]
+ */
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#include "server_link.h"
+
+namespace {
+
+volatile sig_atomic_t g_stop = 0;
+
+void OnSignal(int)
+{
+    g_stop = 1;
+}
+
+void Usage(const char *prog)
+{
+    printf("Usage: %s --device <id> --seg-mb <size> [--ctrl-port 27000] [--port-base 60001] [--tag dsa_rmt]\n"
+           "         [--acl-lib libascendcl.so] [--hcomm-lib libhcomm.so] [--rootinfo /etc/hccl_rootinfo.json]\n",
+           prog);
+}
+
+}  // namespace
+
+int main(int argc, char **argv)
+{
+    int device = -1;
+    long segMb = 512;
+    int ctrlPort = 27000;
+    int portBase = 60001;
+    std::string tag = "dsa_rmt";
+    std::string aclLib = "libascendcl.so";
+    std::string hcommLib = "libhcomm.so";
+    std::string rootinfo = "/etc/hccl_rootinfo.json";
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string k = argv[i];
+        auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
+        if (k == "--device") {
+            device = atoi(next().c_str());
+        } else if (k == "--seg-mb") {
+            segMb = atol(next().c_str());
+        } else if (k == "--ctrl-port") {
+            ctrlPort = atoi(next().c_str());
+        } else if (k == "--port-base") {
+            portBase = atoi(next().c_str());
+        } else if (k == "--tag") {
+            tag = next();
+        } else if (k == "--acl-lib") {
+            aclLib = next();
+        } else if (k == "--hcomm-lib") {
+            hcommLib = next();
+        } else if (k == "--rootinfo") {
+            rootinfo = next();
+        } else {
+            Usage(argv[0]);
+            return 1;
+        }
+    }
+    if (device < 0 || segMb <= 0 || ctrlPort <= 0 || portBase <= 0) {
+        Usage(argv[0]);
+        return 1;
+    }
+
+    signal(SIGINT, OnSignal);
+    signal(SIGTERM, OnSignal);
+    signal(SIGPIPE, SIG_IGN);  // 客户端异常退出时 recv 返回 0/−1 而非收 SIGPIPE
+
+    dsa_rmt::RmtServerLink link;
+    if (link.Init(hcommLib, aclLib, device, rootinfo, static_cast<uint16_t>(portBase), tag) != 0) {
+        return 1;
+    }
+    if (link.AllocSeg(static_cast<uint64_t>(segMb) * 1024 * 1024) != 0) {
+        return 1;
+    }
+
+    const int listenFd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listenFd < 0) {
+        printf("[server][ERROR] socket failed, errno=%d\n", errno);
+        return 1;
+    }
+    int reuse = 1;
+    (void)setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(static_cast<uint16_t>(ctrlPort));
+    if (bind(listenFd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || listen(listenFd, 1) != 0) {
+        printf("[server][ERROR] bind/listen failed, port=%d errno=%d\n", ctrlPort, errno);
+        return 1;
+    }
+    printf("[server] listening, ctrlPort=%d portBase=%d tag=%s seg=%ldMB\n", ctrlPort, portBase, tag.c_str(), segMb);
+    fflush(stdout);
+
+    while (!g_stop) {
+        const int connFd = accept(listenFd, nullptr, nullptr);
+        if (connFd < 0) {
+            if (g_stop) {
+                break;
+            }
+            printf("[server][ERROR] accept failed, errno=%d\n", errno);
+            continue;
+        }
+        (void)link.ServeSession(connFd);
+        close(connFd);
+        fflush(stdout);
+    }
+    close(listenFd);
+    link.Close();
+    printf("[server] bye\n");
+    return 0;
+}
