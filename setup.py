@@ -43,8 +43,11 @@ setup(
     name="dsa_rmt",
     version="1.0.0",
     description="DSA remote-memory operators (dsa_gather_rmt / dsa_scatter_rmt, AIV direct-drive URMA)",
-    packages=["dsa_rmt"],
-    package_dir={"dsa_rmt": os.path.join("python", "dsa_rmt")},
+    packages=["dsa_rmt", "dsa_rmt_ext"],
+    package_dir={
+        "dsa_rmt": os.path.join("python", "dsa_rmt"),
+        "dsa_rmt_ext": "dsa_rmt_ext",
+    },
     ext_modules=[
         Pybind11Extension(
             "dsa_rmt_ext._dsa_rmt",
