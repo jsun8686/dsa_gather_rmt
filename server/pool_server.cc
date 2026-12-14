@@ -1,13 +1,15 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
  * DSA remote-memory operators is licensed under Mulan PSL v2.
- * dsa_pool_server：极简远端内存 peer（持 HBM 段 + 逐核对称建链，无池管理/
+ * dsa_pool_server：极简远端内存 peer（持注册内存段 + 逐核对称建链，无池管理/
  * 无命令协议）。一个客户端会话由一次 TCP 握手承载，EOF 结束后可继续服务下一个。
+ * 注册段介质：hbm（默认）或 host（mmap 锁页 DRAM，hva=原址注册 / dva=
+ * halHostRegister 映射后注册）。
  *
  * 用法：
- *   dsa_pool_server --device <id> --seg-mb <size> [--ctrl-port 27000]
- *                   [--port-base 60001] [--tag dsa_rmt] [--acl-lib ...] [--hcomm-lib ...]
- *                   [--rootinfo /etc/hccl_rootinfo.json]
+ *   dsa_pool_server --device <id> --seg-mb <size> [--mem-kind hbm|host] [--host-reg hva|dva]
+ *                   [--ctrl-port 27000] [--port-base 60001] [--tag dsa_rmt] [--acl-lib ...]
+ *                   [--hcomm-lib ...] [--rootinfo /etc/hccl_rootinfo.json]
  */
 
 #include <arpa/inet.h>
@@ -35,7 +37,8 @@ void OnSignal(int)
 
 void Usage(const char *prog)
 {
-    printf("Usage: %s --device <id> --seg-mb <size> [--ctrl-port 27000] [--port-base 60001] [--tag dsa_rmt]\n"
+    printf("Usage: %s --device <id> --seg-mb <size> [--mem-kind hbm|host] [--host-reg hva|dva]\n"
+           "         [--ctrl-port 27000] [--port-base 60001] [--tag dsa_rmt]\n"
            "         [--acl-lib libascendcl.so] [--hcomm-lib libhcomm.so] [--rootinfo /etc/hccl_rootinfo.json]\n",
            prog);
 }
@@ -52,6 +55,8 @@ int main(int argc, char **argv)
     std::string aclLib = "libascendcl.so";
     std::string hcommLib = "libhcomm.so";
     std::string rootinfo = "/etc/hccl_rootinfo.json";
+    std::string memKind = "hbm";
+    std::string hostReg = "hva";
 
     for (int i = 1; i < argc; ++i) {
         const std::string k = argv[i];
@@ -72,12 +77,34 @@ int main(int argc, char **argv)
             hcommLib = next();
         } else if (k == "--rootinfo") {
             rootinfo = next();
+        } else if (k == "--mem-kind") {
+            memKind = next();
+        } else if (k == "--host-reg") {
+            hostReg = next();
         } else {
             Usage(argv[0]);
             return 1;
         }
     }
     if (device < 0 || segMb <= 0 || ctrlPort <= 0 || portBase <= 0) {
+        Usage(argv[0]);
+        return 1;
+    }
+    dsa_rmt::SegKind segKind;
+    dsa_rmt::HostRegMode hostRegMode;
+    if (memKind == "hbm") {
+        segKind = dsa_rmt::SegKind::SEG_HBM;
+    } else if (memKind == "host") {
+        segKind = dsa_rmt::SegKind::SEG_HOST;
+    } else {
+        Usage(argv[0]);
+        return 1;
+    }
+    if (hostReg == "hva") {
+        hostRegMode = dsa_rmt::HostRegMode::HOST_REG_HVA;
+    } else if (hostReg == "dva") {
+        hostRegMode = dsa_rmt::HostRegMode::HOST_REG_DVA;
+    } else {
         Usage(argv[0]);
         return 1;
     }
@@ -90,7 +117,7 @@ int main(int argc, char **argv)
     if (link.Init(hcommLib, aclLib, device, rootinfo, static_cast<uint16_t>(portBase), tag) != 0) {
         return 1;
     }
-    if (link.AllocSeg(static_cast<uint64_t>(segMb) * 1024 * 1024) != 0) {
+    if (link.AllocSeg(static_cast<uint64_t>(segMb) * 1024 * 1024, segKind, hostRegMode) != 0) {
         return 1;
     }
 

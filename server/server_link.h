@@ -2,7 +2,8 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
  * DSA remote-memory operators is licensed under Mulan PSL v2.
  * 远端内存 peer 的建链服务（server 侧，单对拓扑）：
- *   - 常驻一段 HBM（aclrtMalloc，2MB 对齐）；
+ *   - 常驻一段注册内存（HBM：aclrtMalloc；host DRAM：mmap，可选 halHostRegister
+ *     取 DVA；均 2MB 对齐）；
  *   - 每个客户端会话按 Hello.nCores 建 per-core endpoint（同 EID），把段在各
  *     ep[g] 上各注册一次（与 client 的逐核注册对称——exchangeAllMems 握手
  *     要求两侧注册计数相等），并逐核导入 client 池 desc；
@@ -28,6 +29,9 @@ namespace dsa_rmt {
 
 constexpr uint32_t SERVER_MAX_CORES = DSA_RMT_MAX_CORES;
 
+enum class SegKind { SEG_HBM, SEG_HOST };
+enum class HostRegMode { HOST_REG_HVA, HOST_REG_DVA };
+
 // 单个客户端会话（一个握手连接的生命周期）
 struct ServerSession {
     uint32_t nCores = 0;
@@ -45,8 +49,9 @@ public:
     int Init(const std::string &hcommLib, const std::string &aclLib, int32_t deviceId,
              const std::string &rootinfoPath, uint16_t portBase, const std::string &tag);
 
-    // HBM 段分配（2MB 对齐向上取整；须在 Init 之后调用）
-    int AllocSeg(uint64_t sizeBytes);
+    // 段分配（2MB 对齐向上取整；HBM 走 aclrtMalloc，host 走 mmap——HOST_REG_DVA
+    // 再经 halHostRegister 映射取 DVA 作注册地址；须在 Init 之后调用）
+    int AllocSeg(uint64_t sizeBytes, SegKind kind, HostRegMode hostReg);
 
     uint64_t SegBase() const { return segBase_; }
     uint64_t SegSize() const { return segSize_; }
@@ -84,6 +89,10 @@ private:
     HcommResult (*fnChannelDestroy)(const ChannelHandle *, uint32_t) = nullptr;
 
     int32_t (*fnSetDevice)(int32_t) = nullptr;  // 驱动线程重绑 device 上下文用
+
+    int32_t (*fnHalHostRegister)(void *, uint64_t, uint32_t, uint32_t, void **) = nullptr;
+    int32_t (*fnHalHostUnregisterEx)(void *, uint32_t, uint32_t) = nullptr;
+    void *halLib_ = nullptr;  // libascend_hal.so（HOST_REG_DVA 惰性加载）
 
     void *hcommLib_ = nullptr;
     void *aclLib_ = nullptr;
