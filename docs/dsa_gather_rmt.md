@@ -152,10 +152,13 @@ npu_dsa_gather_rmt_result(h)
 
 配套写入（池导出/换出）：[dsa_scatter_rmt](dsa_scatter_rmt.md)。
 
-## 8. 性能特征
 
-- 单边读：对端数据面零 CPU 参与，读路径只有 client 侧 AIV；
-- GM 直写：无 UB staging、无额外拷贝；
-- 批量 WQE：每 32 条 WQEBB 一次 `batch_commit`，在途达 512 条自动界护 `drain`
-  （SQ/CQ 不溢出），收尾一次 `drain` 收割全部 CQE；
-- 同 pair 的 kv/rope 共用单通道单流，CQE 顺序自洽。
+## 8. 性能实测
+
+环境：Ascend950PR 双 NPU（client 设备 1 ← server 设备 2，单边读拓扑）、
+CANN 9.3.0-beta.1。工况：bs=16、query_count=4096、key_len=16384、
+misses_per_req=2048（32768 条 miss 记录，kv/rope 记录均 1024B，
+单次 launch 65536 条 1KB 读 WQE、67.1MB），eager/graph 各 10 轮中位。
+
+| 性能优化结果基线 | 6.96 GB/s | 42.95 GB/s（graph 47.58） | 0.147 μs |
+
