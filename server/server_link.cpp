@@ -8,11 +8,15 @@
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <linux/mempolicy.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <thread>
@@ -179,7 +183,47 @@ int RmtServerLink::Init(const std::string &hcommLib, const std::string &aclLib, 
     return 0;
 }
 
-int RmtServerLink::AllocSeg(uint64_t sizeBytes, SegKind kind)
+// 解析 /proc/self/numa_maps 中包含 addr 的 VMA，抽取各 NUMA 节点落页数（非致命诊断）：
+// 行按地址升序，取起始地址不大于 addr 的最后一行；令牌形如 N<idx>=<pages>。
+static void ReadSegNumaStats(uint64_t addr, char *out, size_t outLen)
+{
+    out[0] = '\0';
+    FILE *fp = fopen("/proc/self/numa_maps", "r");
+    if (fp == nullptr) {
+        return;
+    }
+    char line[1024];
+    char vma[1024] = "";
+    uint64_t vmaStart = 0;
+    bool found = false;
+    while (fgets(line, sizeof(line), fp) != nullptr) {
+        const uint64_t start = strtoull(line, nullptr, 16);
+        if (start > addr) {
+            break;
+        }
+        if (!found || start >= vmaStart) {
+            found = true;
+            vmaStart = start;
+            (void)snprintf(vma, sizeof(vma), "%s", line);
+        }
+    }
+    (void)fclose(fp);
+    if (!found) {
+        return;
+    }
+    size_t pos = 0;
+    for (char *tok = strtok(vma, " \t\n"); tok != nullptr; tok = strtok(nullptr, " \t\n")) {
+        if (tok[0] == 'N' && strchr(tok, '=') != nullptr) {
+            const int n = snprintf(out + pos, outLen - pos, "%s%s", pos == 0 ? "" : " ", tok);
+            if (n <= 0 || static_cast<size_t>(n) >= outLen - pos) {
+                break;
+            }
+            pos += static_cast<size_t>(n);
+        }
+    }
+}
+
+int RmtServerLink::AllocSeg(uint64_t sizeBytes, SegKind kind, int32_t numaNode)
 {
     if (sizeBytes == 0) {
         printf("[server][ERROR] seg size must be positive\n");
@@ -190,6 +234,10 @@ int RmtServerLink::AllocSeg(uint64_t sizeBytes, SegKind kind)
     segKind_ = kind;
     const char *kindName = "hbm";
     if (kind == SegKind::SEG_HBM) {
+        if (numaNode >= 0) {
+            printf("[server][ERROR] numa binding only applies to host segments\n");
+            return -1;
+        }
         if (fnMalloc(&segPtr_, static_cast<size_t>(aligned), 0) != 0 || segPtr_ == nullptr) {
             printf("[server][ERROR] aclrtMalloc failed, size=%llu aligned=%llu\n",
                    static_cast<unsigned long long>(sizeBytes), static_cast<unsigned long long>(aligned));
@@ -210,6 +258,17 @@ int RmtServerLink::AllocSeg(uint64_t sizeBytes, SegKind kind)
         }
         segPtr_ = base;
         segBase_ = reinterpret_cast<uint64_t>(base);
+        if (numaNode >= 0) {
+            unsigned long nodemask = 1UL << static_cast<unsigned long>(numaNode);
+            if (syscall(SYS_mbind, base, static_cast<size_t>(aligned), MPOL_BIND, &nodemask,
+                        sizeof(unsigned long) * 8, 0UL) != 0) {
+                printf("[server][ERROR] mbind to numa node %d failed, errno=%d\n", numaNode, errno);
+                (void)munmap(segPtr_, static_cast<size_t>(aligned));
+                segPtr_ = nullptr;
+                segBase_ = 0;
+                return -1;
+            }
+        }
         if (halLib_ == nullptr) {
             halLib_ = dlopen("libascend_hal.so", RTLD_NOW | RTLD_NODELETE);
             if (halLib_ == nullptr) {
@@ -244,8 +303,15 @@ int RmtServerLink::AllocSeg(uint64_t sizeBytes, SegKind kind)
         segBase_ = reinterpret_cast<uint64_t>(dva);
     }
     segSize_ = aligned;
-    printf("[server] seg alloc ok, base=0x%llx size=%llu mem=%s\n", static_cast<unsigned long long>(segBase_),
-           static_cast<unsigned long long>(segSize_), kindName);
+    char numaSuffix[192] = "";
+    if (numaNode >= 0) {
+        char stats[128] = "";
+        ReadSegNumaStats(reinterpret_cast<uint64_t>(segPtr_), stats, sizeof(stats));
+        (void)snprintf(numaSuffix, sizeof(numaSuffix), " numa-node=%d (%s)",
+                       numaNode, stats[0] != '\0' ? stats : "numa stats unavailable");
+    }
+    printf("[server] seg alloc ok, base=0x%llx size=%llu mem=%s%s\n", static_cast<unsigned long long>(segBase_),
+           static_cast<unsigned long long>(segSize_), kindName, numaSuffix);
     return 0;
 }
 

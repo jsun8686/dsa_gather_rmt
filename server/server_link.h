@@ -3,7 +3,7 @@
  * DSA remote-memory operators is licensed under Mulan PSL v2.
  * 远端内存 peer 的建链服务（server 侧，单对拓扑）：
  *   - 常驻一段注册内存（HBM：aclrtMalloc；host DRAM：mmap + halHostRegister
- *     映射为设备地址（DVA）后注册；均 2MB 对齐）；
+ *     映射为设备地址（DVA）后注册，可选绑定到指定 NUMA 节点；均 2MB 对齐）；
  *   - 每个客户端会话按 Hello.nCores 建 per-core endpoint（同 EID），把段在各
  *     ep[g] 上各注册一次（与 client 的逐核注册对称——exchangeAllMems 握手
  *     要求两侧注册计数相等），并逐核导入 client 池 desc；
@@ -49,8 +49,9 @@ public:
              const std::string &rootinfoPath, uint16_t portBase, const std::string &tag);
 
     // 段分配（2MB 对齐向上取整；HBM 走 aclrtMalloc，host 走 mmap 并经
-    // halHostRegister 映射取 DVA 作注册地址；须在 Init 之后调用）
-    int AllocSeg(uint64_t sizeBytes, SegKind kind);
+    // halHostRegister 映射取 DVA 作注册地址；numaNode>=0 时 host 段以
+    // MPOL_BIND 绑定到该 NUMA 节点，hbm 段不接受绑定；须在 Init 之后调用）
+    int AllocSeg(uint64_t sizeBytes, SegKind kind, int32_t numaNode);
 
     uint64_t SegBase() const { return segBase_; }
     uint64_t SegSize() const { return segSize_; }

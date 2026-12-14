@@ -4,10 +4,10 @@
  * dsa_pool_server：极简远端内存 peer（持注册内存段 + 逐核对称建链，无池管理/
  * 无命令协议）。一个客户端会话由一次 TCP 握手承载，EOF 结束后可继续服务下一个。
  * 注册段介质：hbm（默认）或 host（mmap 锁页 DRAM，经 halHostRegister 映射为
- * 设备地址后注册）。
+ * 设备地址后注册；可选 --numa-node 将 host 段页绑定到指定 NUMA 节点）。
  *
  * 用法：
- *   dsa_pool_server --device <id> --seg-mb <size> [--mem-kind hbm|host]
+ *   dsa_pool_server --device <id> --seg-mb <size> [--mem-kind hbm|host] [--numa-node <id>]
  *                   [--ctrl-port 27000] [--port-base 60001] [--tag dsa_rmt] [--acl-lib ...]
  *                   [--hcomm-lib ...] [--rootinfo /etc/hccl_rootinfo.json]
  */
@@ -37,7 +37,7 @@ void OnSignal(int)
 
 void Usage(const char *prog)
 {
-    printf("Usage: %s --device <id> --seg-mb <size> [--mem-kind hbm|host]\n"
+    printf("Usage: %s --device <id> --seg-mb <size> [--mem-kind hbm|host] [--numa-node <id>]\n"
            "         [--ctrl-port 27000] [--port-base 60001] [--tag dsa_rmt]\n"
            "         [--acl-lib libascendcl.so] [--hcomm-lib libhcomm.so] [--rootinfo /etc/hccl_rootinfo.json]\n",
            prog);
@@ -56,6 +56,7 @@ int main(int argc, char **argv)
     std::string hcommLib = "libhcomm.so";
     std::string rootinfo = "/etc/hccl_rootinfo.json";
     std::string memKind = "hbm";
+    int numaNode = -1;
 
     for (int i = 1; i < argc; ++i) {
         const std::string k = argv[i];
@@ -78,6 +79,8 @@ int main(int argc, char **argv)
             rootinfo = next();
         } else if (k == "--mem-kind") {
             memKind = next();
+        } else if (k == "--numa-node") {
+            numaNode = atoi(next().c_str());
         } else {
             Usage(argv[0]);
             return 1;
@@ -96,6 +99,16 @@ int main(int argc, char **argv)
         Usage(argv[0]);
         return 1;
     }
+    if (numaNode < -1 || numaNode >= static_cast<int>(sizeof(unsigned long) * 8)) {
+        printf("[server][ERROR] --numa-node must be in [0, %d]\n", static_cast<int>(sizeof(unsigned long) * 8) - 1);
+        Usage(argv[0]);
+        return 1;
+    }
+    if (numaNode >= 0 && segKind != dsa_rmt::SegKind::SEG_HOST) {
+        printf("[server][ERROR] --numa-node only applies to --mem-kind host\n");
+        Usage(argv[0]);
+        return 1;
+    }
 
     signal(SIGINT, OnSignal);
     signal(SIGTERM, OnSignal);
@@ -105,7 +118,7 @@ int main(int argc, char **argv)
     if (link.Init(hcommLib, aclLib, device, rootinfo, static_cast<uint16_t>(portBase), tag) != 0) {
         return 1;
     }
-    if (link.AllocSeg(static_cast<uint64_t>(segMb) * 1024 * 1024, segKind) != 0) {
+    if (link.AllocSeg(static_cast<uint64_t>(segMb) * 1024 * 1024, segKind, numaNode) != 0) {
         return 1;
     }
 
