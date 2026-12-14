@@ -97,6 +97,8 @@ private:
     void *hcommLib_ = nullptr;
     void *aclLib_ = nullptr;
     int32_t deviceId_ = -1;
+    SegKind segKind_ = SegKind::SEG_HBM;
+    HostRegMode hostReg_ = HostRegMode::HOST_REG_HVA;
     EndpointDesc localDesc_{};
     uint64_t segBase_ = 0;
     uint64_t segSize_ = 0;
