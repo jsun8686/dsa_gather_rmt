@@ -1,0 +1,2 @@
+mv asccomm_include  $ASCEND_HOME_PATH/asc/include/comm_api/aicore/asccomm
+mv asccomm_src      $ASCEND_HOME_PATH/asc/impl/comm_api/aicore/asccomm
