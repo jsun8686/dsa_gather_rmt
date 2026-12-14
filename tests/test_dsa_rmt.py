@@ -14,7 +14,8 @@
 
 用法：python -m tests.test_dsa_rmt --server <ip:port> --device 1
     [--bs 4 --query-count 256 --key-len 4096 --misses-per-req 64]
-    [--block-dim 1] [--mode eager|graph|both] [--repeat 10] [--perm]
+    [--kv-dim 512 --rope-dim 64] [--block-dim 1] [--mode eager|graph|both]
+    [--repeat 10] [--perm]
 
 多核矩阵（外层循环，每 bd 独立进程规避进程内多池的设备状态残留）：
     for bd in 1 2 4 8; do python -m tests.test_dsa_rmt --server ... --block-dim $bd; done
@@ -237,6 +238,8 @@ def main():
     ap.add_argument("--query-count", type=int, default=256, help="每请求 top-K query 槽位数")
     ap.add_argument("--key-len", type=int, default=4096, help="每池行 KV 序列长度（token 数）")
     ap.add_argument("--misses-per-req", type=int, default=64, help="每请求 miss 记录数（均匀散布）")
+    ap.add_argument("--kv-dim", type=int, default=512, help="每 token kv 维数（fp16，决定记录搬运字节）")
+    ap.add_argument("--rope-dim", type=int, default=64, help="每 token rope 维数（fp16）")
     ap.add_argument("--perm", action="store_true", help="远端块布局随机洗牌（打散 placement）")
     ap.add_argument("--block-dim", type=int, default=1, help="每进程单值（多 bd 用外层循环独立进程）")
     ap.add_argument("--mode", type=str, default="both", choices=["eager", "graph", "both"])
@@ -245,6 +248,11 @@ def main():
     assert args.query_count > 0 and args.key_len % BLOCK_SIZE == 0 and \
         0 < args.misses_per_req <= args.query_count, \
         "query_count>0, key_len must be multiple of BLOCK_SIZE(128), 0<misses_per_req<=query_count"
+    assert args.kv_dim > 0 and args.rope_dim > 0 and (args.kv_dim + args.rope_dim) * 2 % 32 == 0, \
+        "kv-dim/rope-dim must be positive, record bytes must be 32B aligned"
+    global KV_DIM, ROPE_DIM, REC_BYTES
+    KV_DIM, ROPE_DIM = args.kv_dim, args.rope_dim
+    REC_BYTES = (KV_DIM + ROPE_DIM) * 2
 
     torch.manual_seed(42)
     dev = torch.device("npu", args.device)
