@@ -8,10 +8,9 @@
  * 寻址：源 = pool_entry 两跳（batch 行 → 稳定池行 → 源物理块），目标 = slot 一跳
  * （batch 行 → 目标物理块）。合法性三层校验（索引非负 / 逻辑块不越表宽 / 物理块不越池）
  * 加 miss_mask 唯一闸门，全部在 AIV 上完成：非法或未 miss 的 pair 零搬运、不报错。
- * 解析热路径（消融对比版）：miss 闸门前置（非命中 pair 一次读即出局、零除法，
- * AIV 软除实测 ~44ns/pair）；reqId 命中路径单次软除（无增量游标——隔离游标
- * 寄存器压力 vs 分支重排 codegen）；blockSize 移位几何（2 的幂，host 层校验
- * 保证）。
+ * 解析热路径：miss 闸门前置（非命中 pair 一次读即出局、零除法）；reqId 命中
+ * 路径单次软除（实测优于增量游标：游标寄存器代价 ~26ns/miss 高于软除 ~20ns，
+ * 故不引入游标）；blockSize 移位几何（2 的幂，host 层校验保证）。
  * 搬运：asc::asccomm<UB_CTP> 批量 read_nbi（单记录单 SGE WQE = 1 WQEBB，批量缓冲满
  * 32 条 batch_commit，在途达 512 条界护 Drain，收尾一次 Drain）。单记录单流提交，
  * CQE 顺序自洽。
@@ -166,9 +165,9 @@ static __aicore__ inline void RmtPrefetchChunk(const DsaGatherRmtArgs *args, Rmt
 }
 
 // 三层校验 + miss 闸门；返回 false 表示本 pair 不搬运。
-// miss 闸门前置（非命中 pair 一次读即出局、零除法）；reqId 命中路径单次软除
-// （无增量游标：消融对比版——隔离游标寄存器压力 vs 分支重排 codegen）；
-// kvRecBytes/bs 几何外提传入（blockSize 为 2 的幂，host 层校验保证，div/mod 换移位/与）。
+// miss 闸门前置：非命中 pair 一次读即出局（零除法）；reqId 命中路径单次软除
+// （增量游标实测不抵寄存器代价，不引入）；kvRecBytes/bs 几何外提传入
+// （blockSize 为 2 的幂，host 层校验保证，div/mod 换移位/与）。
 static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint64_t pair,
                                              uint64_t kvRecBytes, uint32_t bsShift, uint32_t bsMask,
                                              RmtPairInfo &out)
