@@ -48,12 +48,12 @@ REC_BYTES = REC_DIM * 2
 
 
 def fill_staging(flat):
-    """按 golden 公式填充：value = (token % 512) + col + (col≥KV_DIM ? 1024 : 0)（值自识别）。"""
-    tok = torch.arange(flat.shape[0], dtype=torch.int32).remainder(512)
-    flat.copy_(tok.view(-1, 1).to(flat.dtype))
+    """按 golden 公式填充：value = (token % 512) + col + (col≥KV_DIM ? 1024 : 0)（值自识别）。
+    整型求和后单次转 fp16：fp16 整数仅 ≤2048 精确，>2048 时两侧舍入路径必须一致。"""
+    tok = torch.arange(flat.shape[0], dtype=torch.int32, device=flat.device).remainder(512)
     col = torch.arange(flat.shape[1], dtype=torch.int32, device=flat.device)
     seg = torch.where(col < KV_DIM, 0, 1024)
-    flat.add_((col + seg).to(flat.dtype).view(1, -1))
+    flat.copy_((tok.view(-1, 1) + (col + seg).view(1, -1)).to(flat.dtype))
 
 
 def golden_check(host_kv, res_kv, pool_idx, topk, slots, mask, ctx):
@@ -69,9 +69,9 @@ def golden_check(host_kv, res_kv, pool_idx, topk, slots, mask, ctx):
     written = expected_sources.ge(0).nonzero(as_tuple=False).flatten()
     src = expected_sources.index_select(0, written)
 
-    rec_exp = src.remainder(512).to(torch.float16).view(-1, 1) + torch.arange(
-        REC_DIM, dtype=torch.float16).view(1, -1)
-    rec_exp[:, KV_DIM:] += 1024  # rope 段偏移（记录内分段）
+    col = torch.arange(REC_DIM, dtype=torch.int32)
+    seg = torch.where(col < KV_DIM, 0, 1024)  # rope 段偏移（记录内分段）
+    rec_exp = (src.remainder(512).view(-1, 1) + (col + seg).view(1, -1)).to(torch.float16)
     rec_flat = res_kv.view(-1, REC_DIM)
     dev_idx = written.to(res_kv.device)
     assert torch.equal(rec_flat.index_select(0, dev_idx).cpu(), rec_exp), "records mismatch"
