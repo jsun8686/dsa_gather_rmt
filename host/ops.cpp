@@ -23,6 +23,9 @@ void CheckCommon(uint32_t blockSize, uint32_t queryCount, uint32_t numRequests, 
     if (blockSize == 0 || queryCount == 0 || numRequests == 0) {
         throw std::runtime_error("dsa_gather_rmt: blockSize/queryCount/numRequests must be positive");
     }
+    if ((blockSize & (blockSize - 1U)) != 0) {
+        throw std::runtime_error("dsa_gather_rmt: blockSize must be a power of 2 (kernel shift addressing)");
+    }
     if (kvDim == 0) {
         throw std::runtime_error("dsa_gather_rmt: kvDim must be positive");
     }

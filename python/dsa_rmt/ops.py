@@ -60,6 +60,8 @@ def _validate(resident_kv, resident_block_table, host_block_table, request_pool_
     nreq = int(num_requests)
     if bs <= 0 or nreq <= 0:
         raise ValueError("block_size/num_requests must be positive")
+    if bs & (bs - 1) != 0:
+        raise ValueError("block_size must be a power of 2 (kernel shift addressing), got %d" % bs)
     if resident_kv.dim() != 4 or resident_kv.shape[2] != 1:
         raise ValueError("resident_kv: shape must be [P, block_size, 1, kv_dim], got %s" % (
             tuple(resident_kv.shape)))
