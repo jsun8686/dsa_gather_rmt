@@ -70,7 +70,7 @@ def main():
     ap.add_argument("--kinds", type=str, default="host,hbm",
                     help="逗号分隔（host/hbm），按顺序轮跑，server 需以对应 --mem-kind 启动")
     ap.add_argument("--io-sizes", type=str, default="1024,2048,4096,8192", help="逗号分隔：每记录搬运字节数")
-    ap.add_argument("--block-dims", type=str, default="1,2,4,8")
+    ap.add_argument("--block-dims", type=str, default="1,2,4,8,12")
     ap.add_argument("--total-mb", type=int, default=128, help="每 launch 总搬运量（MB，各 io 恒定）")
     ap.add_argument("--mode", type=str, default="eager", choices=["eager", "graph", "both"])
     ap.add_argument("--repeat", type=int, default=10)
