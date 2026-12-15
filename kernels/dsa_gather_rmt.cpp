@@ -8,9 +8,10 @@
  * 寻址：源 = pool_entry 两跳（batch 行 → 稳定池行 → 源物理块），目标 = slot 一跳
  * （batch 行 → 目标物理块）。合法性三层校验（索引非负 / 逻辑块不越表宽 / 物理块不越池）
  * 加 miss_mask 唯一闸门，全部在 AIV 上完成：非法或未 miss 的 pair 零搬运、不报错。
- * 解析热路径零软除法（AIV 软除实测 ~44ns/pair）：miss 闸门前置（非命中 pair 一次读
- * 即出局）、reqId 增量维护（chunk 入口一次除）、blockSize 移位几何（2 的幂，host
- * 层校验保证）。
+ * 解析热路径（消融对比版）：miss 闸门前置（非命中 pair 一次读即出局、零除法，
+ * AIV 软除实测 ~44ns/pair）；reqId 命中路径单次软除（无增量游标——隔离游标
+ * 寄存器压力 vs 分支重排 codegen）；blockSize 移位几何（2 的幂，host 层校验
+ * 保证）。
  * 搬运：asc::asccomm<UB_CTP> 批量 read_nbi（单记录单 SGE WQE = 1 WQEBB，批量缓冲满
  * 32 条 batch_commit，在途达 512 条界护 Drain，收尾一次 Drain）。单记录单流提交，
  * CQE 顺序自洽。
@@ -165,10 +166,10 @@ static __aicore__ inline void RmtPrefetchChunk(const DsaGatherRmtArgs *args, Rmt
 }
 
 // 三层校验 + miss 闸门；返回 false 表示本 pair 不搬运。
-// 热路径零软除法（AIV 软除 ~44ns/pair 的实测教训）：miss 闸门前置（非命中 pair
-// 一次读即出局）；reqId 由调用方增量维护传入；kvRecBytes/bs 几何外提传入
-// （blockSize 为 2 的幂，host 层校验保证，div/mod 换移位/与）。
-static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint64_t pair, uint32_t reqId,
+// miss 闸门前置（非命中 pair 一次读即出局、零除法）；reqId 命中路径单次软除
+// （无增量游标：消融对比版——隔离游标寄存器压力 vs 分支重排 codegen）；
+// kvRecBytes/bs 几何外提传入（blockSize 为 2 的幂，host 层校验保证，div/mod 换移位/与）。
+static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint64_t pair,
                                              uint64_t kvRecBytes, uint32_t bsShift, uint32_t bsMask,
                                              RmtPairInfo &out)
 {
@@ -181,9 +182,10 @@ static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint6
     __gm__ int64_t *chIdxTbl = reinterpret_cast<__gm__ int64_t *>(args->rmtChannelIdx);
     __gm__ int64_t *kvAddrTbl = reinterpret_cast<__gm__ int64_t *>(args->rmtKvAddr);
 
-    if (mask[pair] == 0) {  // miss 闸门前置：非命中 pair 零表访问
+    if (mask[pair] == 0) {  // miss 闸门前置：非命中 pair 零表访问、零除法
         return false;
     }
+    const uint32_t reqId = static_cast<uint32_t>(pair / args->queryCount);
     const int32_t poolEntry = poolIdx[reqId];
     if (poolEntry < 0 || static_cast<uint32_t>(poolEntry) >= args->hostPoolCapacity) {
         return false;
@@ -212,13 +214,14 @@ static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint6
     return true;
 }
 
-static inline __aicore__ bool RmtResolvePairUb(const DsaGatherRmtArgs *args, int32_t i, uint32_t reqId,
+static inline __aicore__ bool RmtResolvePairUb(const DsaGatherRmtArgs *args, int32_t i, uint64_t pair,
                                                RmtUbCache &c, RmtChunkBuf &cb, uint64_t kvRecBytes,
                                                uint32_t bsShift, uint32_t bsMask, RmtPairInfo &out)
 {
-    if (cb.mask(i) == 0) {  // miss 闸门前置：非命中 pair 一次 UB 读即出局
+    if (cb.mask(i) == 0) {  // miss 闸门前置：非命中 pair 一次 UB 读即出局（零除法）
         return false;
     }
+    const uint32_t reqId = static_cast<uint32_t>(pair / args->queryCount);  // 仅命中 pair 付一次软除
     const int32_t poolEntry = c.poolIdx(static_cast<int32_t>(reqId));
     if (poolEntry < 0 || static_cast<uint32_t>(poolEntry) >= args->hostPoolCapacity) {
         return false;
@@ -407,16 +410,9 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
             }
             const uint64_t lo = (pairBegin > cs) ? pairBegin : cs;
             const uint64_t hi = (pairEnd < ce) ? pairEnd : ce;
-            const uint32_t qc = args->queryCount;
-            uint32_t reqId = static_cast<uint32_t>(lo / qc);  // chunk 入口一次除，循环内增量维护
-            uint32_t idx = static_cast<uint32_t>(lo - static_cast<uint64_t>(reqId) * qc);
-            for (uint64_t pair = lo; pair < hi; ++pair, ++idx) {
-                if (idx == qc) {
-                    idx = 0;
-                    ++reqId;
-                }
+            for (uint64_t pair = lo; pair < hi; ++pair) {
                 RmtPairInfo rp;
-                if (!RmtResolvePairUb(args, static_cast<int32_t>(pair - cs), reqId, cache, *cur, kvRecBytes,
+                if (!RmtResolvePairUb(args, static_cast<int32_t>(pair - cs), pair, cache, *cur, kvRecBytes,
                                       bsShift, bsMask, rp)) {
                     continue;
                 }
@@ -437,16 +433,9 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
             evtNxt = te;
         }
     } else {
-        const uint32_t qc = args->queryCount;
-        uint32_t reqId = static_cast<uint32_t>(pairBegin / qc);  // 入口一次除，循环内增量维护
-        uint32_t idx = static_cast<uint32_t>(pairBegin - static_cast<uint64_t>(reqId) * qc);
-        for (uint64_t pair = pairBegin; pair < pairEnd; ++pair, ++idx) {
-            if (idx == qc) {
-                idx = 0;
-                ++reqId;
-            }
+        for (uint64_t pair = pairBegin; pair < pairEnd; ++pair) {
             RmtPairInfo rp;
-            if (!RmtResolvePair(args, pair, reqId, kvRecBytes, bsShift, bsMask, rp)) {
+            if (!RmtResolvePair(args, pair, kvRecBytes, bsShift, bsMask, rp)) {
                 continue;
             }
             const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp, pair + 1 == pairEnd, pair, kvRecBytes,
