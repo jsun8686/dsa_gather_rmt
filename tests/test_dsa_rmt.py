@@ -7,7 +7,7 @@
 流程（单 (blockDim, mode) 点，每 bd 独立进程）：
     build_case（staging + resident 块池 + 索引元数据）
     → RmtPool.create（握手建链，逐核通道）
-    → 块表导出（scatter：拷贝清单整块写入远端 [kv 区][rope 区]，恒等/perm 布局）
+    → 块表导出（scatter：拷贝清单整块写入远端单区，恒等/perm 布局）
     → gather submit → synchronize → result
     → golden round-trip 对拍（written 集合数据 + sentinel untouched 精确一致）
     → Event 计时（warmup×3 + repeat 中位）→ csv 行
@@ -41,20 +41,22 @@ FATBIN_CANDIDATES = [
 
 BLOCK_SIZE = 128
 KV_DIM, ROPE_DIM = 512, 64
+REC_DIM = KV_DIM + ROPE_DIM  # 单记录 = kv‖rope 拼接（记录内分段偏移见 golden 公式）
 SENTINEL = -1000.0
-# 每 miss 记录搬运字节 = 单 token 的 kv+rope（fp16）；gather per-token、scatter per-block
-REC_BYTES = (KV_DIM + ROPE_DIM) * 2
+# 每 miss 记录搬运字节 = 单 token 记录（kv‖rope 拼接，fp16）；gather per-token、scatter per-block
+REC_BYTES = REC_DIM * 2
 
 
-def fill_staging(flat, offset):
-    """按 golden 公式填充：value = (token % 512) + channel_idx + offset（值自识别）。"""
+def fill_staging(flat):
+    """按 golden 公式填充：value = (token % 512) + col + (col≥KV_DIM ? 1024 : 0)（值自识别）。"""
     tok = torch.arange(flat.shape[0], dtype=torch.int32).remainder(512)
     flat.copy_(tok.view(-1, 1).to(flat.dtype))
-    flat.add_(torch.arange(flat.shape[1], dtype=flat.dtype, device=flat.device).view(1, -1))
-    flat.add_(offset)
+    col = torch.arange(flat.shape[1], dtype=torch.int32, device=flat.device)
+    seg = torch.where(col < KV_DIM, 0, 1024)
+    flat.add_((col + seg).to(flat.dtype).view(1, -1))
 
 
-def golden_check(host_kv, host_rope, res_kv, res_rope, pool_idx, topk, slots, mask, ctx):
+def golden_check(host_kv, res_kv, pool_idx, topk, slots, mask, ctx):
     """round-trip 对拍：written 集合数据 + sentinel untouched 精确一致（CPU 标准答案）。"""
     bs = ctx["bs"]
     active = mask.cpu().to(torch.bool)
@@ -67,15 +69,13 @@ def golden_check(host_kv, host_rope, res_kv, res_rope, pool_idx, topk, slots, ma
     written = expected_sources.ge(0).nonzero(as_tuple=False).flatten()
     src = expected_sources.index_select(0, written)
 
-    kv_exp = src.remainder(512).to(torch.float16).view(-1, 1) + torch.arange(KV_DIM, dtype=torch.float16).view(1, -1)
-    rope_exp = (src.remainder(512).to(torch.float16).view(-1, 1) +
-                torch.arange(ROPE_DIM, dtype=torch.float16).view(1, -1) + 1024)
-    kv_flat = res_kv.view(-1, KV_DIM)
-    rope_flat = res_rope.view(-1, ROPE_DIM)
+    rec_exp = src.remainder(512).to(torch.float16).view(-1, 1) + torch.arange(
+        REC_DIM, dtype=torch.float16).view(1, -1)
+    rec_exp[:, KV_DIM:] += 1024  # rope 段偏移（记录内分段）
+    rec_flat = res_kv.view(-1, REC_DIM)
     dev_idx = written.to(res_kv.device)
-    assert torch.equal(kv_flat.index_select(0, dev_idx).cpu(), kv_exp), "kv records mismatch"
-    assert torch.equal(rope_flat.index_select(0, dev_idx).cpu(), rope_exp), "rope records mismatch"
-    touched = kv_flat.ne(SENTINEL).any(dim=1) | rope_flat.ne(SENTINEL).any(dim=1)
+    assert torch.equal(rec_flat.index_select(0, dev_idx).cpu(), rec_exp), "records mismatch"
+    touched = rec_flat.ne(SENTINEL).any(dim=1)
     assert torch.equal(touched.cpu(), expected_sources.ge(0)), "untouched destinations mismatch (zero-copy broken)"
     return int(written.numel())
 
@@ -91,18 +91,13 @@ def build_case(bs, query_count, key_len, misses_per_req, perm, dev):
                res_slots_per_req=res_blk_per_req * BLOCK_SIZE, res_blk_num=res_blk_num,
                host_blk_num=host_blk_num)
 
-    hbm_elems = (host_blk_num + res_blk_num) * BLOCK_SIZE * (KV_DIM + ROPE_DIM)
+    hbm_elems = (host_blk_num + res_blk_num) * BLOCK_SIZE * REC_DIM
     hbm = torch.empty(hbm_elems, dtype=torch.float16, device=dev)
     h_num = host_blk_num * BLOCK_SIZE
-    host_kv = hbm[:h_num * KV_DIM].view(host_blk_num, BLOCK_SIZE, KV_DIM)
-    host_rope = hbm[h_num * KV_DIM:h_num * (KV_DIM + ROPE_DIM)].view(host_blk_num, BLOCK_SIZE, ROPE_DIM)
-    r_off = h_num * (KV_DIM + ROPE_DIM)
-    res_kv = hbm[r_off:r_off + res_blk_num * BLOCK_SIZE * KV_DIM].view(res_blk_num, BLOCK_SIZE, KV_DIM)
-    res_rope = hbm[r_off + res_blk_num * BLOCK_SIZE * KV_DIM:].view(res_blk_num, BLOCK_SIZE, ROPE_DIM)
-    fill_staging(host_kv.view(-1, KV_DIM), 0)
-    fill_staging(host_rope.view(-1, ROPE_DIM), 1024)
+    host_kv = hbm[:h_num * REC_DIM].view(host_blk_num, BLOCK_SIZE, REC_DIM)
+    res_kv = hbm[h_num * REC_DIM:].view(res_blk_num, BLOCK_SIZE, REC_DIM)
+    fill_staging(host_kv.view(-1, REC_DIM))
     res_kv.fill_(SENTINEL)
-    res_rope.fill_(SENTINEL)
 
     host_tbl = torch.arange(host_blk_num, dtype=torch.int32, device=dev).view(bs, host_blk_per_req)
     res_tbl = torch.arange(res_blk_num, dtype=torch.int32, device=dev).view(bs, res_blk_per_req)
@@ -116,7 +111,7 @@ def build_case(bs, query_count, key_len, misses_per_req, perm, dev):
     mask = mask_row.view(1, -1).repeat(bs, 1).to(dev)
 
     records = int(mask.sum().item())
-    return dict(hbm=hbm, host_kv=host_kv, host_rope=host_rope, res_kv=res_kv, res_rope=res_rope,
+    return dict(hbm=hbm, host_kv=host_kv, res_kv=res_kv,
                 host_tbl=host_tbl, res_tbl=res_tbl, pool_idx=pool_idx, topk=topk, slots=slots, mask=mask,
                 ctx=ctx, records=records,
                 perm=torch.randperm(host_blk_num) if perm else None)
@@ -125,16 +120,15 @@ def build_case(bs, query_count, key_len, misses_per_req, perm, dev):
 def build_layout(case, dev):
     """远端段块布局 + scatter/gather 表组（恒等或 perm 布局）。
 
-    远端段双区：[kv 区 f_blk 块][rope 区 f_blk 块]；scatter 拷贝清单 块 q →
-    目标块 slot[q]（恒等 slot=q；perm slot=perm[q]）；gather 每源物理块的远端
-    基址与其目标块的自然位置一致（round-trip 对拍公式与 golden 同源）。
+    远端段单区：[f_blk 个块]（每块 BLOCK_SIZE 条 kv 记录，rope 融入）；
+    scatter 拷贝清单 块 q → 目标块 slot[q]（恒等 slot=q；perm slot=perm[q]）；
+    gather 每源物理块的远端基址与其目标块的自然位置一致（round-trip 对拍
+    公式与 golden 同源）。
     """
-    host_kv, host_rope = case["host_kv"], case["host_rope"]
+    host_kv = case["host_kv"]
     f_blk = host_kv.shape[0]
     seg_base = case["seg_base"]
-    blk_kv_bytes = BLOCK_SIZE * KV_DIM * 2
-    blk_rope_bytes = BLOCK_SIZE * ROPE_DIM * 2
-    rope_region_off = f_blk * blk_kv_bytes  # 段内 rope 区字节偏移
+    blk_bytes = BLOCK_SIZE * REC_BYTES
 
     perm = case["perm"]
     if perm is None:
@@ -145,18 +139,15 @@ def build_layout(case, dev):
     slot = (gslot % f_blk).to(dev)
 
     # gather 表：每源物理块 q 的远端基址（= 其目标块 slot[q] 的自然位置）
-    kv_addr = (seg_base + slot * blk_kv_bytes).to(torch.int64)
-    rope_addr = (seg_base + rope_region_off + slot * blk_rope_bytes).to(torch.int64)
+    kv_addr = (seg_base + slot * blk_bytes).to(torch.int64)
 
     # scatter 表：目标块自然位置（恒等放置）+ 拷贝清单
     ar = torch.arange(f_blk, dtype=torch.int64)
-    sc_kv_addr = (seg_base + ar * blk_kv_bytes).to(dev)
-    sc_rope_addr = (seg_base + rope_region_off + ar * blk_rope_bytes).to(dev)
+    sc_kv_addr = (seg_base + ar * blk_bytes).to(dev)
     sc_route = torch.zeros(f_blk, dtype=torch.int64, device=dev)
     src_blk = torch.arange(f_blk, dtype=torch.int32, device=dev)
     dst_blk = slot.to(torch.int32)
-    return dict(route=route, kv_addr=kv_addr, rope_addr=rope_addr,
-                sc_kv_addr=sc_kv_addr, sc_rope_addr=sc_rope_addr, sc_route=sc_route,
+    return dict(route=route, kv_addr=kv_addr, sc_kv_addr=sc_kv_addr, sc_route=sc_route,
                 src_blk=src_blk, dst_blk=dst_blk, blocks=f_blk)
 
 
@@ -186,32 +177,29 @@ def run_point(bd, case, server_ip, server_port, device, fatbin, mode, repeat):
         case["seg_base"] = pool.seg_base
         layout = build_layout(case, torch.device("npu", device))
 
-        # 导出（scatter：块表一次写，源池即 host_kv/host_rope 原生块池）
-        host_kv4 = case["host_kv"].view(-1, BLOCK_SIZE, 1, KV_DIM)
-        host_rope4 = case["host_rope"].view(-1, BLOCK_SIZE, 1, ROPE_DIM)
+        # 导出（scatter：块表一次写，源池即 host_kv 原生块池）
+        host_kv4 = case["host_kv"].view(-1, BLOCK_SIZE, 1, REC_DIM)
         t0 = time.time()
-        hs = npu_dsa_scatter_rmt_submit(host_kv4, host_rope4, layout["src_blk"], layout["dst_blk"],
-                                        pool.mc_table, layout["sc_route"],
-                                        layout["sc_kv_addr"], layout["sc_rope_addr"])
+        hs = npu_dsa_scatter_rmt_submit(host_kv4, layout["src_blk"], layout["dst_blk"],
+                                        pool.mc_table, layout["sc_route"], layout["sc_kv_addr"])
         torch.npu.synchronize()
         npu_dsa_scatter_rmt_result(hs)
         print("[test] scatter done, blocks=%d (%.2fs)" % (layout["blocks"], time.time() - t0))
 
-        kv4 = case["res_kv"].view(case["res_kv"].shape[0], BLOCK_SIZE, 1, KV_DIM)
-        rope4 = case["res_rope"].view(case["res_rope"].shape[0], BLOCK_SIZE, 1, ROPE_DIM)
+        kv4 = case["res_kv"].view(case["res_kv"].shape[0], BLOCK_SIZE, 1, REC_DIM)
         bs = case["mask"].shape[0]
 
         def submit():
             return npu_dsa_gather_rmt_submit(
-                kv4, rope4, case["res_tbl"], case["host_tbl"], case["pool_idx"], case["topk"],
+                kv4, case["res_tbl"], case["host_tbl"], case["pool_idx"], case["topk"],
                 case["slots"], case["mask"], BLOCK_SIZE, bs, pool.mc_table, layout["route"],
-                layout["kv_addr"], layout["rope_addr"])
+                layout["kv_addr"])
 
         # eager warmup 首跑（fatbin lazy load 图外纪律）+ round-trip 对拍
         h = submit()
         torch.npu.synchronize()
         npu_dsa_gather_rmt_result(h)
-        n = golden_check(case["host_kv"], case["host_rope"], case["res_kv"], case["res_rope"],
+        n = golden_check(case["host_kv"], case["res_kv"],
                          case["pool_idx"], case["topk"], case["slots"], case["mask"], case["ctx"])
         print("[test] golden PASS (bd=%d records=%d perm=%s)" % (
             bd, n, "on" if case["perm"] is not None else "off"))

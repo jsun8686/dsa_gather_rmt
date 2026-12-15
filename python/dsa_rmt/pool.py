@@ -3,14 +3,15 @@
 """RmtPool：远端内存会话门面（client 侧）。
 
   create      —— mem_reg（逐核对称注册）→ link（握手 + 逐核通道）→ ops_init
-                 （fatbin 显式链）→ 常驻 device 表固化（mc_table）
-  bind_layout —— 固化远端段块布局（恒等双区：[kv 区 P 块][rope 区 P 块]，
-                 块基址表常驻 device）
+                  （fatbin 显式链）→ 常驻 device 表固化（mc_table）
+  bind_layout —— 固化远端段块布局（恒等单区：[P 块]，每块 BS 条 kv 记录，
+                  rope 融入 kv buffer，块基址表常驻 device）
   scatter     —— 块表写（拷贝清单整块写入；分片保护 + 片间等待）
   wait        —— 状态页轮询（超时 + 错误码）
   destroy     —— 逆序清理（mc → unreg → endpoints → 关会话连接；server 见 EOF 自清）
 
-布局约定（调用方契约）：远端段为块管理单段池，bind_layout 固化恒等双区布局；
+布局约定（调用方契约）：远端段为块管理单段池，bind_layout 固化恒等单区布局
+（rope 融入 kv buffer：kv_dim = kv 在前、rope 拼接在后的整条记录元素数）；
 自定义布局（块散布/多段）时直接经 ops.py 原语提交自备地址表，本门面只负责
 通道/表/搬运，不感知业务布局。
 """
@@ -46,8 +47,7 @@ class RmtPool:
         self.seg_base = 0
         self.seg_size = 0
         self.layout = None       # bind_layout 固化的块布局参数（dict）
-        self.kv_addr = None      # int64 [P] 目标块远端 kv 基址表（恒等布局）
-        self.rope_addr = None    # int64 [P] 目标块远端 rope 基址表（恒等布局）
+        self.kv_addr = None      # int64 [P] 目标块远端 kv 区基址表（恒等布局，rope 融入）
         self.route = None        # int64 [P] 目标块段号表（单段恒 0）
         self._status_base = 0
         self._status_count = 0
@@ -81,26 +81,23 @@ class RmtPool:
         self._status_base = _dsa_rmt.alloc_status(self._status_count)
         self._created = True
 
-    def bind_layout(self, block_size: int, kv_dim: int, rope_dim: int,
-                    kv_elem_size: int = 2, rope_elem_size: int = 2) -> None:
-        """固化远端段块布局（恒等双区）：[kv 区 P 块][rope 区 P 块]。
+    def bind_layout(self, block_size: int, kv_dim: int, kv_elem_size: int = 2) -> None:
+        """固化远端段块布局（恒等单区）：[P 块]，每块 block_size 条 kv 记录。
 
+        kv_dim = kv 在前、rope 拼接在后的整条记录元素数；
         P = 段容量取整块数；块基址表常驻 device（scatter/gather 共用）。
         """
         self._check_created()
         kv_blk = block_size * kv_dim * kv_elem_size
-        rope_blk = block_size * rope_dim * rope_elem_size
-        blocks = self.seg_size // (kv_blk + rope_blk)
+        blocks = self.seg_size // kv_blk
         if blocks <= 0:
-            raise ValueError("segment %d bytes too small for one block pair (%d + %d)" % (
-                self.seg_size, kv_blk, rope_blk))
+            raise ValueError("segment %d bytes too small for one block (%d bytes)" % (
+                self.seg_size, kv_blk))
         dev = torch.device("npu", self.device_id)
         ar = torch.arange(blocks, dtype=torch.int64)
-        self.layout = dict(block_size=int(block_size), kv_dim=int(kv_dim), rope_dim=int(rope_dim),
-                           kv_elem_size=int(kv_elem_size), rope_elem_size=int(rope_elem_size),
-                           blocks=int(blocks))
+        self.layout = dict(block_size=int(block_size), kv_dim=int(kv_dim),
+                           kv_elem_size=int(kv_elem_size), blocks=int(blocks))
         self.kv_addr = (self.seg_base + ar * kv_blk).to(dev)
-        self.rope_addr = (self.seg_base + blocks * kv_blk + ar * rope_blk).to(dev)
         self.route = torch.zeros(blocks, dtype=torch.int64).to(dev)
 
     def destroy(self) -> None:
@@ -116,7 +113,6 @@ class RmtPool:
         self.mc_table = None
         self.layout = None
         self.kv_addr = None
-        self.rope_addr = None
         self.route = None
         try:
             print("[pool] destroy_link begin (+%.1fs)" % _elap())
@@ -131,10 +127,11 @@ class RmtPool:
         self._created = False
 
     # ── scatter（块表写） ────────────────────────────────────────────────
-    def scatter(self, src_kv, src_rope, src_blk_list=None, dst_blk_list=None,
+    def scatter(self, src_kv, src_blk_list=None, dst_blk_list=None,
                 wait: bool = True) -> int:
         """块表写：将 src_blk_list 指定的源物理块整块写入远端目标块。
 
+        src_kv 为设备侧源 KV 物理块池（[P, block_size, 1, kv_dim]，rope 融入）；
         dst_blk_list 默认与 src_blk_list 相同（恒等映射）；须先 bind_layout。
         单次 launch 块数上限 1024（防御性分片；内核在途界护支持任意总量），
         片间等待。返回最后一片 status 基址（已 wait；再 wait 无害——槽已终态）。
@@ -151,20 +148,20 @@ class RmtPool:
         st = 0
         for lo in range(0, int(src_blk_list.shape[0]), chunk):
             sub = slice(lo, lo + chunk)
-            st = self._scatter_once(src_kv, src_rope, src_blk_list[sub], dst_blk_list[sub])
+            st = self._scatter_once(src_kv, src_blk_list[sub], dst_blk_list[sub])
             if wait:
                 self.wait(st, block_dim=self.n_cores)
         return st
 
-    def _scatter_once(self, src_kv, src_rope, src_blk_list, dst_blk_list):
+    def _scatter_once(self, src_kv, src_blk_list, dst_blk_list):
         status = self.next_status(self.n_cores)
         stream = torch.npu.current_stream().npu_stream
         lay = self.layout
-        _dsa_rmt.scatter_submit(src_kv.data_ptr(), src_rope.data_ptr(), src_blk_list.data_ptr(),
+        _dsa_rmt.scatter_submit(src_kv.data_ptr(), src_blk_list.data_ptr(),
                                 dst_blk_list.data_ptr(), self.mc_table.data_ptr(), self.route.data_ptr(),
-                                self.kv_addr.data_ptr(), self.rope_addr.data_ptr(), status,
+                                self.kv_addr.data_ptr(), status,
                                 int(src_blk_list.shape[0]), lay["block_size"], lay["kv_dim"],
-                                lay["rope_dim"], lay["kv_elem_size"], lay["rope_elem_size"],
+                                lay["kv_elem_size"],
                                 int(src_kv.shape[0]), lay["blocks"], stream, self.n_cores)
         return status
 

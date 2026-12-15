@@ -1,21 +1,22 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
  * DSA remote-memory operators is licensed under Mulan PSL v2.
- * dsa_gather_rmt：批量回源读。按 miss_mask 逐记录从远端内存池读取 per-token 的
- * KV/RoPE 向量，直写本端 resident 物理块池（URMA GM 直写，无 UB staging、无 host 中转）。
+ * dsa_gather_rmt：批量回源读。按 miss_mask 逐记录从远端内存池读取 per-token
+ * 记录（kv‖rope 拼接单条），直写本端 resident 物理块池（URMA GM 直写，无 UB
+ * staging、无 host 中转）。
  *
  * 寻址：源 = pool_entry 两跳（batch 行 → 稳定池行 → 源物理块），目标 = slot 一跳
  * （batch 行 → 目标物理块）。合法性三层校验（索引非负 / 逻辑块不越表宽 / 物理块不越池）
  * 加 miss_mask 唯一闸门，全部在 AIV 上完成：非法或未 miss 的 pair 零搬运、不报错。
- * 搬运：asc::asccomm<UB_CTP> 批量 read_nbi（单 SGE WQE = 1 WQEBB，批量缓冲满 32 条
- * batch_commit，在途达 512 条界护 Drain，收尾一次 Drain）。kv 与 rope 共用同一 handle
- * （单流提交，CQE 顺序自洽）。
+ * 搬运：asc::asccomm<UB_CTP> 批量 read_nbi（单记录单 SGE WQE = 1 WQEBB，批量缓冲满
+ * 32 条 batch_commit，在途达 512 条界护 Drain，收尾一次 Drain）。单记录单流提交，
+ * CQE 顺序自洽。
  * 多核：pair（req_id × query_id）按核均分（尾核 +1），核间零依赖；每核一条
  * multi_channel_handle（独立 Jetty/SQ，核间提交物理隔离），核内按源物理块所在段
  * get_handle_ref(channelIdx) 路由。表入参可靠性（rmtMultiChannels 长度 = blockDim、
  * rmtChannelIdx ∈ [0, 段数)）由 host 层校验保证；越界由 impl get_handle_ref 的
  * channel_idx >= channel_num 硬检查兜底。
- * 错误码：0x2xx=kv 追加（[16:24]=通信库返回码）、0x3xx=rope 追加、0x4xx=batch_commit、
+ * 错误码：0x2xx=kv 追加（[16:24]=通信库返回码）、0x4xx=batch_commit、
  *        0x5xx=drain（[16:24]=通信库返回码）。状态页协议见 common/dsa_rmt_types.h。
  */
 
@@ -54,10 +55,8 @@ constexpr asc::wqe_entry DSA_RMT_WQE_CQE = {
 // pair 解析结果：校验通过且 miss 时填充，调用方据此追加批量读
 struct RmtPairInfo {
     int64_t channelIdx;    // 源块所在段号（rmtChannelIdx[srcBlk]，get_handle_ref 的 channel_idx）
-    uint64_t dstKvOff;     // resident KV 池内目标偏移（字节）
-    uint64_t dstRopeOff;   // resident RoPE 池内目标偏移（字节）
-    GM_ADDR srcKv;         // 远端 kv 区源地址
-    GM_ADDR srcRope;       // 远端 rope 区源地址
+    uint64_t dstKvOff;     // resident KV 池内目标偏移（字节，记录 = kv‖rope 拼接）
+    GM_ADDR srcKv;         // 远端 kv 区源地址（rope 融入）
 };
 
 static inline __aicore__ uint64_t RmtRoundUp(uint64_t n, uint64_t unit)
@@ -80,13 +79,11 @@ struct RmtUbCache {
     TBuf<TPosition::VECIN> bHost;
     TBuf<TPosition::VECIN> bCh;
     TBuf<TPosition::VECIN> bKv;
-    TBuf<TPosition::VECIN> bRope;
     LocalTensor<int32_t> poolIdx;
     LocalTensor<int32_t> resTbl;
     LocalTensor<int32_t> hostTbl;
     LocalTensor<int64_t> chIdx;
     LocalTensor<int64_t> kvAddr;
-    LocalTensor<int64_t> ropeAddr;
     RmtChunkBuf a;
     RmtChunkBuf b;
 };
@@ -107,10 +104,10 @@ static inline __aicore__ void RmtCopyTensor(LocalTensor<int64_t> &dst, uint64_t 
 
 static inline __aicore__ bool RmtUbInit(TPipe &pipe, RmtUbCache &c, const DsaGatherRmtArgs *args)
 {
-    const uint64_t bases[9] = {args->requestPoolIndices, args->residentBlockTable, args->hostBlockTable,
-                               args->rmtChannelIdx, args->rmtKvAddr, args->rmtRopeAddr,
+    const uint64_t bases[8] = {args->requestPoolIndices, args->residentBlockTable, args->hostBlockTable,
+                               args->rmtChannelIdx, args->rmtKvAddr,
                                args->topkTokenPositions, args->residentSlots, args->missMask};
-    for (uint32_t k = 0; k < 9; k++) {
+    for (uint32_t k = 0; k < 8; k++) {
         if (bases[k] & 31ULL) {
             return false;
         }
@@ -120,7 +117,7 @@ static inline __aicore__ bool RmtUbInit(TPipe &pipe, RmtUbCache &c, const DsaGat
     const uint64_t hostElems = RmtRoundUp(static_cast<uint64_t>(args->hostPoolCapacity) * args->hostTableWidth, 8);
     const uint64_t blkElems = RmtRoundUp(args->hostBlkNum, 4);
     const uint64_t chunkElems = RmtRoundUp(DSA_RMT_CHUNK_PAIRS, 8);
-    const uint64_t total = (poolElems + resElems + hostElems) * 4 + blkElems * 8 * 3 + chunkElems * 4 * 3 * 2;
+    const uint64_t total = (poolElems + resElems + hostElems) * 4 + blkElems * 8 * 2 + chunkElems * 4 * 3 * 2;
     if (poolElems == 0 || resElems == 0 || hostElems == 0 || blkElems == 0 || total > DSA_RMT_UB_TABLE_BUDGET) {
         return false;
     }
@@ -129,7 +126,6 @@ static inline __aicore__ bool RmtUbInit(TPipe &pipe, RmtUbCache &c, const DsaGat
     pipe.InitBuffer(c.bHost, static_cast<uint32_t>(hostElems * 4));
     pipe.InitBuffer(c.bCh, static_cast<uint32_t>(blkElems * 8));
     pipe.InitBuffer(c.bKv, static_cast<uint32_t>(blkElems * 8));
-    pipe.InitBuffer(c.bRope, static_cast<uint32_t>(blkElems * 8));
     pipe.InitBuffer(c.a.bTopk, static_cast<uint32_t>(chunkElems * 4));
     pipe.InitBuffer(c.a.bSlots, static_cast<uint32_t>(chunkElems * 4));
     pipe.InitBuffer(c.a.bMask, static_cast<uint32_t>(chunkElems * 4));
@@ -141,7 +137,6 @@ static inline __aicore__ bool RmtUbInit(TPipe &pipe, RmtUbCache &c, const DsaGat
     c.hostTbl = c.bHost.Get<int32_t>();
     c.chIdx = c.bCh.Get<int64_t>();
     c.kvAddr = c.bKv.Get<int64_t>();
-    c.ropeAddr = c.bRope.Get<int64_t>();
     c.a.topk = c.a.bTopk.Get<int32_t>();
     c.a.slots = c.a.bSlots.Get<int32_t>();
     c.a.mask = c.a.bMask.Get<int32_t>();
@@ -153,7 +148,6 @@ static inline __aicore__ bool RmtUbInit(TPipe &pipe, RmtUbCache &c, const DsaGat
     RmtCopyTensor(c.hostTbl, args->hostBlockTable, static_cast<uint32_t>(hostElems));
     RmtCopyTensor(c.chIdx, args->rmtChannelIdx, static_cast<uint32_t>(blkElems));
     RmtCopyTensor(c.kvAddr, args->rmtKvAddr, static_cast<uint32_t>(blkElems));
-    RmtCopyTensor(c.ropeAddr, args->rmtRopeAddr, static_cast<uint32_t>(blkElems));
     SetFlag<HardEvent::MTE2_V>(0);
     WaitFlag<HardEvent::MTE2_V>(0);
     return true;
@@ -179,7 +173,6 @@ static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint6
     __gm__ int32_t *resTbl = reinterpret_cast<__gm__ int32_t *>(args->residentBlockTable);
     __gm__ int64_t *chIdxTbl = reinterpret_cast<__gm__ int64_t *>(args->rmtChannelIdx);
     __gm__ int64_t *kvAddrTbl = reinterpret_cast<__gm__ int64_t *>(args->rmtKvAddr);
-    __gm__ int64_t *ropeAddrTbl = reinterpret_cast<__gm__ int64_t *>(args->rmtRopeAddr);
 
     const uint32_t reqId = static_cast<uint32_t>(pair / args->queryCount);
     const int32_t poolEntry = poolIdx[reqId];
@@ -206,12 +199,9 @@ static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint6
         return false;
     }
     const uint64_t kvRecBytes = static_cast<uint64_t>(args->kvDim) * args->kvElemSize;
-    const uint64_t ropeRecBytes = static_cast<uint64_t>(args->ropeDim) * args->ropeElemSize;
     out.channelIdx = chIdxTbl[srcBlk];  // 值域由 host 校验保证（[0, 段数)），impl 兜底硬检查
     out.dstKvOff = (static_cast<uint64_t>(dstBlk) * bs + dstOff) * kvRecBytes;
-    out.dstRopeOff = (static_cast<uint64_t>(dstBlk) * bs + dstOff) * ropeRecBytes;
     out.srcKv = reinterpret_cast<GM_ADDR>(kvAddrTbl[srcBlk] + static_cast<int64_t>(srcOff) * kvRecBytes);
-    out.srcRope = reinterpret_cast<GM_ADDR>(ropeAddrTbl[srcBlk] + static_cast<int64_t>(srcOff) * ropeRecBytes);
     return true;
 }
 
@@ -246,16 +236,13 @@ static inline __aicore__ bool RmtResolvePairUb(const DsaGatherRmtArgs *args, uin
         return false;
     }
     const uint64_t kvRecBytes = static_cast<uint64_t>(args->kvDim) * args->kvElemSize;
-    const uint64_t ropeRecBytes = static_cast<uint64_t>(args->ropeDim) * args->ropeElemSize;
     out.channelIdx = c.chIdx(srcBlk);
     out.dstKvOff = (static_cast<uint64_t>(dstBlk) * bs + dstOff) * kvRecBytes;
-    out.dstRopeOff = (static_cast<uint64_t>(dstBlk) * bs + dstOff) * ropeRecBytes;
     out.srcKv = reinterpret_cast<GM_ADDR>(c.kvAddr(srcBlk) + static_cast<int64_t>(srcOff) * kvRecBytes);
-    out.srcRope = reinterpret_cast<GM_ADDR>(c.ropeAddr(srcBlk) + static_cast<int64_t>(srcOff) * ropeRecBytes);
     return true;
 }
 
-// 追加闸门：每 WQEBB 计 1（kv/rope 各自追加后各调一次），达 32 提交、在途达 512 Drain。
+// 追加闸门：每 WQEBB 计 1（每条 read_nbi 追加后调用），达 32 提交、在途达 512 Drain。
 // 返回 0 成功；非 0 为通信库返回码，stage=1 提交失败 / 2 Drain 失败（调用方据此分段编码错误码）。
 template <typename BH>
 static __aicore__ inline int32_t RmtAppendGate(asc::asccomm<asc::COMM_PROTOCOL_UB_CTP> &ac, BH &bh,
@@ -285,16 +272,15 @@ static __aicore__ inline int32_t RmtAppendGate(asc::asccomm<asc::COMM_PROTOCOL_U
 
 template <typename BH>
 static __aicore__ inline uint64_t RmtPostPair(asc::asccomm<asc::COMM_PROTOCOL_UB_CTP> &ac, BH &bh,
-                                              __gm__ uint8_t *resKvGm, __gm__ uint8_t *resRopeGm,
-                                              const RmtPairInfo &rp, bool lastPair, uint64_t pair,
-                                              uint64_t kvRecBytes, uint64_t ropeRecBytes, uint32_t &pending,
+                                              __gm__ uint8_t *resKvGm, const RmtPairInfo &rp, bool lastPair,
+                                              uint64_t pair, uint64_t kvRecBytes, uint32_t &pending,
                                               uint32_t &committed, uint64_t &copied)
 {
     const uint32_t channelIdx = static_cast<uint32_t>(rp.channelIdx);
     auto &kvRef = ac.get_handle_ref(bh, channelIdx, rp.srcKv);
-    const bool kvCqe = (pending + 1 == DSA_RMT_BATCH_WQEBB_LIMIT) || (lastPair && ropeRecBytes == 0);
+    const bool cqe = (pending + 1 == DSA_RMT_BATCH_WQEBB_LIMIT) || lastPair;
     int32_t ret;
-    if (kvCqe) {
+    if (cqe) {
         ret = ac.read_nbi<DSA_RMT_WQE_CQE>(kvRef, reinterpret_cast<GM_ADDR>(resKvGm + rp.dstKvOff), rp.srcKv,
                                            static_cast<uint32_t>(kvRecBytes));
     } else {
@@ -309,24 +295,6 @@ static __aicore__ inline uint64_t RmtPostPair(asc::asccomm<asc::COMM_PROTOCOL_UB
     if (ret != asc::HCOMM_SUCCESS) {
         return (stage == 2 ? 0x500 : 0x400) + (static_cast<uint64_t>(ret) & 0xFFFFFF);
     }
-    if (ropeRecBytes > 0) {
-        auto &ropeRef = ac.get_handle_ref(bh, channelIdx, rp.srcRope);
-        const bool ropeCqe = (pending + 1 == DSA_RMT_BATCH_WQEBB_LIMIT) || lastPair;
-        if (ropeCqe) {
-            ret = ac.read_nbi<DSA_RMT_WQE_CQE>(ropeRef, reinterpret_cast<GM_ADDR>(resRopeGm + rp.dstRopeOff),
-                                               rp.srcRope, static_cast<uint32_t>(ropeRecBytes));
-        } else {
-            ret = ac.read_nbi<DSA_RMT_WQE_NO_CQE>(ropeRef, reinterpret_cast<GM_ADDR>(resRopeGm + rp.dstRopeOff),
-                                                  rp.srcRope, static_cast<uint32_t>(ropeRecBytes));
-        }
-        if (ret != asc::HCOMM_SUCCESS) {
-            return 0x300 + (pair & 0xFF) + (static_cast<uint64_t>(ret) << 16);
-        }
-        ret = RmtAppendGate(ac, bh, pending, committed, stage);
-        if (ret != asc::HCOMM_SUCCESS) {
-            return (stage == 2 ? 0x500 : 0x400) + (static_cast<uint64_t>(ret) & 0xFFFFFF);
-        }
-    }
     copied++;
     return 0;
 }
@@ -338,16 +306,15 @@ static __aicore__ inline uint64_t RmtPostPair(asc::asccomm<asc::COMM_PROTOCOL_UB
 // 参数块的 GM 指针）。故入口签名与 DsaGatherRmtArgs 字段顺序/类型严格一致（尾置 reserved
 // 不参与签名），体内重组为结构体后使用。
 extern "C" __global__ __aicore__ void dsa_gather_rmt(
-    uint64_t residentKv, uint64_t residentRope, uint64_t residentBlockTable, uint64_t hostBlockTable,
+    uint64_t residentKv, uint64_t residentBlockTable, uint64_t hostBlockTable,
     uint64_t requestPoolIndices, uint64_t topkTokenPositions, uint64_t residentSlots, uint64_t missMask,
-    uint64_t rmtMultiChannels, uint64_t rmtChannelIdx, uint64_t rmtKvAddr, uint64_t rmtRopeAddr,
-    uint64_t statusGm, uint32_t numRequests, uint32_t queryCount, uint32_t blockSize, uint32_t kvDim,
-    uint32_t ropeDim, uint32_t kvElemSize, uint32_t ropeElemSize, uint32_t hostPoolCapacity,
-    uint32_t hostTableWidth, uint32_t residentTableWidth, uint32_t hostBlkNum, uint32_t residentBlkNum)
+    uint64_t rmtMultiChannels, uint64_t rmtChannelIdx, uint64_t rmtKvAddr, uint64_t statusGm,
+    uint32_t numRequests, uint32_t queryCount, uint32_t blockSize, uint32_t kvDim, uint32_t kvElemSize,
+    uint32_t hostPoolCapacity, uint32_t hostTableWidth, uint32_t residentTableWidth, uint32_t hostBlkNum,
+    uint32_t residentBlkNum)
 {
     DsaGatherRmtArgs argsStorage{};
     argsStorage.residentKv = residentKv;
-    argsStorage.residentRope = residentRope;
     argsStorage.residentBlockTable = residentBlockTable;
     argsStorage.hostBlockTable = hostBlockTable;
     argsStorage.requestPoolIndices = requestPoolIndices;
@@ -357,15 +324,12 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
     argsStorage.rmtMultiChannels = rmtMultiChannels;
     argsStorage.rmtChannelIdx = rmtChannelIdx;
     argsStorage.rmtKvAddr = rmtKvAddr;
-    argsStorage.rmtRopeAddr = rmtRopeAddr;
     argsStorage.status = statusGm;
     argsStorage.numRequests = numRequests;
     argsStorage.queryCount = queryCount;
     argsStorage.blockSize = blockSize;
     argsStorage.kvDim = kvDim;
-    argsStorage.ropeDim = ropeDim;
     argsStorage.kvElemSize = kvElemSize;
-    argsStorage.ropeElemSize = ropeElemSize;
     argsStorage.hostPoolCapacity = hostPoolCapacity;
     argsStorage.hostTableWidth = hostTableWidth;
     argsStorage.residentTableWidth = residentTableWidth;
@@ -386,11 +350,9 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
     const uint64_t pairEnd = pairBegin + corePairCount;
 
     __gm__ uint8_t *resKvGm = reinterpret_cast<__gm__ uint8_t *>(args->residentKv);
-    __gm__ uint8_t *resRopeGm = reinterpret_cast<__gm__ uint8_t *>(args->residentRope);
     __gm__ uint64_t *mcTbl = reinterpret_cast<__gm__ uint64_t *>(args->rmtMultiChannels);
 
     const uint64_t kvRecBytes = static_cast<uint64_t>(args->kvDim) * args->kvElemSize;
-    const uint64_t ropeRecBytes = static_cast<uint64_t>(args->ropeDim) * args->ropeElemSize;
 
     if (pairBegin >= pairEnd) {  // 无任务：不触碰句柄直接成功收尾（空批 make_batch_handle 无意义）
         DsaRmtStatusSet(w, 1, 0);
@@ -405,7 +367,7 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
     __ubuf__ uint8_t batchBuf[DSA_RMT_BATCH_BUF_SIZE];
     asc::asccomm<asc::COMM_PROTOCOL_UB_CTP> asccomm;
     auto bh = asccomm.make_batch_handle(mc, batchBuf, DSA_RMT_BATCH_BUF_SIZE);
-    uint32_t pending = 0;    // UB 准备缓冲内未提交的 WQEBB（每 read_nbi 追加 1 WQEBB：kv/rope 各计）
+    uint32_t pending = 0;    // UB 准备缓冲内未提交的 WQEBB（每 read_nbi 追加 1 WQEBB）
     uint32_t committed = 0;  // 已提交未 Drain 的在途 WQEBB（阈值触发即 Drain，防 SQ/CQ 溢出）
     uint64_t copied = 0;
 
@@ -437,8 +399,8 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
                 if (!RmtResolvePairUb(args, pair, cs, cache, *cur, rp)) {
                     continue;
                 }
-                const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, resRopeGm, rp, pair + 1 == hi, pair,
-                                                kvRecBytes, ropeRecBytes, pending, committed, copied);
+                const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp, pair + 1 == hi, pair, kvRecBytes,
+                                                pending, committed, copied);
                 if (ec != 0) {
                     DsaRmtStatusFinish(w, ec);
                     DsaRmtKernelEpilogue();
@@ -459,8 +421,8 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
             if (!RmtResolvePair(args, pair, rp)) {
                 continue;
             }
-            const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, resRopeGm, rp, pair + 1 == pairEnd, pair,
-                                            kvRecBytes, ropeRecBytes, pending, committed, copied);
+            const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp, pair + 1 == pairEnd, pair, kvRecBytes,
+                                            pending, committed, copied);
             if (ec != 0) {
                 DsaRmtStatusFinish(w, ec);
                 DsaRmtKernelEpilogue();
@@ -477,7 +439,7 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
         }
     }
     DsaRmtStatusSet(w, 1, copied);  // word1 = 本核搬运 record 数
-    int32_t ret = asccomm.drain(bh);  // 单 handle 单次收尾 Drain（kv/rope 同流，CQE 顺序自洽）
+    int32_t ret = asccomm.drain(bh);  // 单 handle 单次收尾 Drain（单流提交，CQE 顺序自洽）
     if (ret != asc::HCOMM_SUCCESS) {
         DsaRmtStatusFinish(w, 0x500 + (static_cast<uint64_t>(ret) & 0xFFFFFF));
         DsaRmtKernelEpilogue();

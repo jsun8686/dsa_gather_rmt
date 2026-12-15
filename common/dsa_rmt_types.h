@@ -13,7 +13,7 @@
  *   word1   = 搬运作数（gather=record 数 / scatter=行数），终态后有效。
  *
  * 错误码分段：0x1xx=块表项非法（scatter；[16:24]=1 源侧/2 目标侧）、
- * 0x2xx/0x3xx=WQE 追加（[16:24]=通信库返回码）、0x4xx=batch_commit、
+ * 0x2xx=WQE 追加（[16:24]=通信库返回码）、0x4xx=batch_commit、
  * 0x5xx=drain（[16:24]=通信库返回码）。
  */
 
@@ -24,36 +24,32 @@
 
 // ── dsa_scatter_rmt（批量写）：块表驱动 ────────────────────────────────
 // 将设备侧源物理块整块写入远端内存池目标块（拷贝清单由调用方分配器给定，
-// srcBlkList[i] → dstBlkList[i]，每块 kv/rope 双区各一条 WQE）。
+// srcBlkList[i] → dstBlkList[i]，每块一条 WQE）。rope 数据融入 kv buffer：
+// 单 token 记录 = kv‖rope 拼接的连续字节串，单记录单区布局。
 // 源寻址一跳（源池 + 块号），目标寻址一跳（rmtKvAddr[dstBlk]，
 // 所在段由 rmtChannelIdx[dstBlk] 路由）。
 struct DsaScatterRmtArgs {
-    uint64_t srcKv;            // [P_src, BS, 1, kvDim] 源 KV 物理块池
-    uint64_t srcRope;          // [P_src, BS, 1, ropeDim] 源 RoPE 物理块池
+    uint64_t srcKv;            // [P_src, BS, 1, kvDim] 源 KV 物理块池（含融入的 rope 拼接段）
     uint64_t srcBlkList;       // [N] int32 源物理块表
     uint64_t dstBlkList;       // [N] int32 目标物理块表
     uint64_t rmtMultiChannels; // [blockDim] int64 每核 multi_channel_handle
     uint64_t rmtChannelIdx;    // [P_dst] int64 目标块→段号（channel_idx）
-    uint64_t rmtKvAddr;        // [P_dst] int64 目标块→远端 kv 区基址
-    uint64_t rmtRopeAddr;      // [P_dst] int64 目标块→远端 rope 区基址
+    uint64_t rmtKvAddr;        // [P_dst] int64 目标块→远端 kv 区基址（rope 融入）
     uint64_t status;           // 每核 64B 槽（status + blockIdx*64）
     uint32_t blkCnt;           // 拷贝清单长度（N）
     uint32_t blockSize;        // 物理 block token 数
-    uint32_t kvDim;            // KV record 元素数
-    uint32_t ropeDim;          // RoPE record 元素数
-    uint32_t kvElemSize;       // KV 元素字节（1=int8 / 2=fp16）
-    uint32_t ropeElemSize;     // RoPE 元素字节
+    uint32_t kvDim;            // KV record 元素数（kv 在前、rope 拼接在后的整条记录）
+    uint32_t kvElemSize;       // KV 元素字节（1=int8 / 2=fp16/bf16）
     uint32_t srcBlkNum;        // 源物理块数（越界防御）
     uint32_t dstBlkNum;        // 目标物理块数（越界防御）
     uint32_t reserved;
 };
 
-// ── dsa_gather_rmt（批量读）：miss 记录回源，表驱动双区（kv/rope）───────
+// ── dsa_gather_rmt（批量读）：miss 记录回源，表驱动单记录（rope 融入 kv buffer）──
 // miss_mask 唯一闸门 + pool_entry 两跳源寻址 + slot 一跳目标寻址
 // + 三层校验（索引非负/逻辑块不越表宽/物理块不越池）。
 struct DsaGatherRmtArgs {
-    uint64_t residentKv;         // [P_dst, BS, 1, kvDim] 目标 KV 物理块池（原地写）
-    uint64_t residentRope;       // [P_dst, BS, 1, ropeDim] 目标 RoPE 物理块池
+    uint64_t residentKv;         // [P_dst, BS, 1, kvDim] 目标 KV 物理块池（原地写，rope 融入）
     uint64_t residentBlockTable; // [numReq, W_dst] int32 batch 行→目标物理块
     uint64_t hostBlockTable;     // [poolCap, W_src] int32 池行→源物理块（远端页表）
     uint64_t requestPoolIndices; // [numReq] int32 batch 行→稳定池行（两跳桥）
@@ -62,16 +58,13 @@ struct DsaGatherRmtArgs {
     uint64_t missMask;           // [numReq, queryCount] int32 搬运开关（1=搬）
     uint64_t rmtMultiChannels;   // [nCore] int64 每核 multi_channel_handle
     uint64_t rmtChannelIdx;      // [P_src] int64 源物理块→段号（channel_idx）
-    uint64_t rmtKvAddr;          // [P_src] int64 源物理块→远端 kv 区基址
-    uint64_t rmtRopeAddr;        // [P_src] int64 源物理块→远端 rope 区基址
+    uint64_t rmtKvAddr;          // [P_src] int64 源物理块→远端 kv 区基址（rope 融入）
     uint64_t status;             // 每核 64B 槽（status + blockIdx*64）
     uint32_t numRequests;        // batch 行数
     uint32_t queryCount;         // 每请求 topk 槽位宽（pair_count = numReq*queryCount）
     uint32_t blockSize;          // 物理 block token 数
-    uint32_t kvDim;              // KV record 元素数
-    uint32_t ropeDim;            // RoPE record 元素数
-    uint32_t kvElemSize;         // KV 元素字节（1=int8 / 2=fp16）
-    uint32_t ropeElemSize;       // RoPE 元素字节
+    uint32_t kvDim;              // KV record 元素数（kv 在前、rope 拼接在后的整条记录）
+    uint32_t kvElemSize;         // KV 元素字节（1=int8 / 2=fp16/bf16）
     uint32_t hostPoolCapacity;   // 池行数（hostBlockTable dim0）
     uint32_t hostTableWidth;     // 源页表宽（W_src）
     uint32_t residentTableWidth; // 目标页表宽（W_dst）
