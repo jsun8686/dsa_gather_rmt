@@ -15,6 +15,7 @@
 用法：python -m tests.test_dsa_rmt --server <ip:port> --device 1
     [--bs 4 --query-count 256 --key-len 4096 --misses-per-req 64]
     [--block-dim 1] [--mode eager|graph|both] [--repeat 10] [--perm]
+    [--kv-dim 512 --rope-dim 64]
 
 多核矩阵（外层循环，每 bd 独立进程规避进程内多池的设备状态残留）：
     for bd in 1 2 4 8; do python -m tests.test_dsa_rmt --server ... --block-dim $bd; done
@@ -218,6 +219,7 @@ def run_point(bd, case, server_ip, server_port, device, fatbin, mode, repeat):
 
 
 def main():
+    global KV_DIM, ROPE_DIM, REC_DIM, REC_BYTES  # 声明须先于 argparse 默认值对常量的读取
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", type=str, required=True, help="pool server ip:port")
     ap.add_argument("--device", type=int, default=0)
@@ -229,10 +231,17 @@ def main():
     ap.add_argument("--block-dim", type=int, default=1, help="每进程单值（多 bd 用外层循环独立进程）")
     ap.add_argument("--mode", type=str, default="both", choices=["eager", "graph", "both"])
     ap.add_argument("--repeat", type=int, default=10)
+    ap.add_argument("--kv-dim", type=int, default=KV_DIM, help="记录 kv 段元素数（golden 分段偏移基准）")
+    ap.add_argument("--rope-dim", type=int, default=ROPE_DIM, help="记录 rope 段元素数")
     args = ap.parse_args()
     assert args.query_count > 0 and args.key_len % BLOCK_SIZE == 0 and \
         0 < args.misses_per_req <= args.query_count, \
         "query_count>0, key_len must be multiple of BLOCK_SIZE(128), 0<misses_per_req<=query_count"
+    KV_DIM, ROPE_DIM = args.kv_dim, args.rope_dim
+    REC_DIM = KV_DIM + ROPE_DIM
+    REC_BYTES = REC_DIM * 2
+    assert KV_DIM > 0 and ROPE_DIM > 0 and REC_BYTES % 32 == 0, \
+        "kv-dim/rope-dim must be positive and record bytes 32B aligned"
 
     torch.manual_seed(42)
     dev = torch.device("npu", args.device)
