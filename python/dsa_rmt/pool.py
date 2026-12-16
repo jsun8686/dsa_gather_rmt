@@ -43,7 +43,7 @@ class RmtPool:
         self.hcomm_lib = hcomm_lib
         self.rootinfo_path = rootinfo_path
         self.timeout_sec = timeout_sec
-        self.eid_layer = eid_layer  # EID 选层（0 直连 / 1 CLOS plane1 / 2 CLOS plane2），双侧需一致
+        self.eid_layer = eid_layer  # EID 选层（0 直连 / 1 CLOS 窄平面 / 2 CLOS 宽平面聚合），双侧需一致
         self.mc = []             # [n_cores] 每核 multi_channel_handle（u64 device 地址）
         self.mc_table = None     # int64 [n_cores] device 常驻表（内核 rmtMultiChannels）
         self.seg_base = 0

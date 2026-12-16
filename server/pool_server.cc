@@ -10,7 +10,8 @@
  *   dsa_pool_server --device <id> --seg-mb <size> [--mem-kind hbm|host] [--numa-node <id>]
  *                   [--ctrl-port 27000] [--port-base 60001] [--tag dsa_rmt] [--eid-layer 0|1|2]
  *                   [--acl-lib ...] [--hcomm-lib ...] [--rootinfo /etc/hccl_rootinfo.json]
- *   --eid-layer：EID 选层（0=直连 1=CLOS plane1 双口 2=CLOS plane2 六口，须与 client 一致）
+ *   --eid-layer：EID 选层（0=直连 1=CLOS 窄平面 2=CLOS 宽平面聚合，按端口数
+ *                选取，须与 client 一致）
  */
 
 #include <arpa/inet.h>
@@ -41,7 +42,7 @@ void Usage(const char *prog)
     printf("Usage: %s --device <id> --seg-mb <size> [--mem-kind hbm|host] [--numa-node <id>]\n"
            "         [--ctrl-port 27000] [--port-base 60001] [--tag dsa_rmt] [--eid-layer 0|1|2]\n"
            "         [--acl-lib libascendcl.so] [--hcomm-lib libhcomm.so] [--rootinfo /etc/hccl_rootinfo.json]\n"
-           "       --eid-layer: EID 选层（0=直连 1=CLOS plane1 双口 2=CLOS plane2 六口，须与 client 一致）\n",
+           "       --eid-layer: EID 选层（0=直连 1=CLOS 窄平面 2=CLOS 宽平面聚合，按端口数选取，须与 client 一致）\n",
            prog);
 }
 

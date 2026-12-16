@@ -4,8 +4,9 @@
  * EID 解析（client ext 与 server 共用）：rootinfo（默认 /etc/hccl_rootinfo.json）
  * 内按 device_id == phyId 的 rank 块选取 EID（32 hex = 16B）。
  * eidLayer 取值：0 = 直连段（net_layer 0）第一个 EID（默认，现行行为）；
- * 1 / 2 = CLOS 段（net_layer 1）内 plane_id 为 1 / 2 的聚合 EID
- * （plane1 = 双口聚合，plane2 = 六口聚合）。
+ * 1 / 2 = CLOS 段（net_layer 1）内端口数最少 / 最多的聚合 EID（本环境分别
+ * 对应双口窄平面与六口宽平面）；选取按端口数，与 rootinfo 排版、plane_id
+ * 命名、EID 前缀解耦。
  */
 
 #ifndef DSA_RMT_EID_RESOLVER_H

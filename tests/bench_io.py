@@ -76,7 +76,7 @@ def main():
     ap.add_argument("--mode", type=str, default="eager", choices=["eager", "graph", "both"])
     ap.add_argument("--repeat", type=int, default=10)
     ap.add_argument("--eid-layer", type=int, default=0, choices=[0, 1, 2],
-                    help="EID 选层（透传子进程；0=直连 1=CLOS plane1 2=CLOS plane2，须与 server 一致）")
+                    help="EID 选层（透传子进程；0=直连 1=CLOS 窄平面 2=CLOS 宽平面聚合，须与 server 一致）")
     args = ap.parse_args()
 
     kinds = [k.strip() for k in args.kinds.split(",") if k.strip()]

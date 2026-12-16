@@ -234,7 +234,7 @@ def main():
     ap.add_argument("--kv-dim", type=int, default=KV_DIM, help="记录 kv 段元素数（golden 分段偏移基准）")
     ap.add_argument("--rope-dim", type=int, default=ROPE_DIM, help="记录 rope 段元素数")
     ap.add_argument("--eid-layer", type=int, default=0, choices=[0, 1, 2],
-                    help="EID 选层：0=直连（默认） 1=CLOS plane1 双口 2=CLOS plane2 六口，须与 server 一致")
+                    help="EID 选层：0=直连（默认） 1=CLOS 窄平面 2=CLOS 宽平面聚合（按端口数选取），须与 server 一致")
     args = ap.parse_args()
     assert args.query_count > 0 and args.key_len % BLOCK_SIZE == 0 and \
         0 < args.misses_per_req <= args.query_count, \
