@@ -146,10 +146,11 @@ void DestroyMc()
 
 }  // namespace
 
-// 初始化：SetDevice → phyId → rootinfo EID → desc（DEVICE+EID+拓扑四元组）→
-// 每核 HcommEndpointCreate（同 desc；hcomm 无 EID 判重，ctx/MR 进程级去重）
+// 初始化：SetDevice → phyId → rootinfo EID（eidLayer 选层，语义见 eid_resolver.h）→
+// desc（DEVICE+EID+拓扑四元组）→ 每核 HcommEndpointCreate（同 desc；hcomm 无 EID
+// 判重，ctx/MR 进程级去重）
 void CliInit(int deviceId, const std::string &rootinfoPath, const std::string &aclLib,
-             const std::string &hcommLib, uint32_t nCores)
+             const std::string &hcommLib, uint32_t nCores, uint32_t eidLayer)
 {
     if (g_inited) {
         throw std::runtime_error("client already inited");
@@ -157,6 +158,9 @@ void CliInit(int deviceId, const std::string &rootinfoPath, const std::string &a
     if (nCores == 0 || nCores > CLI_MAX_CORES) {
         throw std::runtime_error("n_cores must be in [1," + std::to_string(CLI_MAX_CORES) + "], got " +
                                  std::to_string(nCores));
+    }
+    if (eidLayer > 2) {
+        throw std::runtime_error("eid_layer must be in [0,2], got " + std::to_string(eidLayer));
     }
     void *aclLibH = dlopen(aclLib.c_str(), RTLD_NOW | RTLD_GLOBAL);
     if (aclLibH == nullptr) {
@@ -184,12 +188,12 @@ void CliInit(int deviceId, const std::string &rootinfoPath, const std::string &a
         throw std::runtime_error("aclrtGetPhyDevIdByLogicDevId failed, deviceId=" + std::to_string(deviceId));
     }
     std::array<uint8_t, DSA_RMT_EID_LEN> eid{};
-    if (DsaRmtResolveEid(rootinfoPath, static_cast<uint32_t>(phyId), eid) != 0) {
+    if (DsaRmtResolveEid(rootinfoPath, static_cast<uint32_t>(phyId), eid, eidLayer) != 0) {
         throw std::runtime_error("EID resolve failed, phyId=" + std::to_string(phyId) +
                                  " rootinfo=" + rootinfoPath);
     }
-    printf("[cli] EID resolved, deviceId=%d phyId=%d eid=%s\n", deviceId, phyId,
-           DsaRmtEidToString(eid).c_str());
+    printf("[cli] EID resolved, deviceId=%d phyId=%d eid=%s (layer=%u)\n", deviceId, phyId,
+           DsaRmtEidToString(eid).c_str(), eidLayer);
 
     if (EndpointDescInit(&g_localDesc, 1) != 0) {
         throw std::runtime_error("EndpointDescInit failed");
@@ -478,7 +482,8 @@ PYBIND11_MODULE(_dsa_rmt, m)
     m.doc() = "dsa_rmt: per-core channel link + gather/scatter remote-memory operators";
     // 建链
     m.def("init", &CliInit, py::arg("device_id"), py::arg("rootinfo") = "/etc/hccl_rootinfo.json",
-          py::arg("acl_lib") = "libascendcl.so", py::arg("hcomm_lib") = "libhcomm.so", py::arg("n_cores") = 1);
+          py::arg("acl_lib") = "libascendcl.so", py::arg("hcomm_lib") = "libhcomm.so", py::arg("n_cores") = 1,
+          py::arg("eid_layer") = 0);
     m.def("local_desc", &CliLocalDesc);
     m.def("mem_reg", &CliMemReg, py::arg("addr"), py::arg("size"), py::arg("tag") = "dsa_rmt_hbm");
     m.def("link", &CliLink, py::arg("server_ip"), py::arg("server_port"));

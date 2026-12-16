@@ -8,10 +8,15 @@
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <linux/mempolicy.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <thread>
@@ -25,6 +30,8 @@ namespace {
 // 握手帧内 desc 缓冲与 EndpointDesc ABI 的锚定：hcomm 头升级导致 sizeof 变化时
 // 此处编译失败（而非线上握手截断）
 static_assert(sizeof(EndpointDesc) <= DSA_RMT_EP_DESC_BUF, "DSA_RMT_EP_DESC_BUF too small for EndpointDesc ABI");
+
+constexpr uint32_t HOST_MEM_MAP_DEV = 3;  // libascend_hal halHostRegister 的映射 flag
 
 const char *TsNow()
 {
@@ -78,7 +85,8 @@ bool SendAll(int fd, const void *buf, size_t len)
 }  // namespace
 
 int RmtServerLink::Init(const std::string &hcommLib, const std::string &aclLib, int32_t deviceId,
-                        const std::string &rootinfoPath, uint16_t portBase, const std::string &tag)
+                        const std::string &rootinfoPath, uint16_t portBase, const std::string &tag,
+                        uint32_t eidLayer)
 {
     portBase_ = portBase;
     tag_ = tag;
@@ -136,12 +144,12 @@ int RmtServerLink::Init(const std::string &hcommLib, const std::string &aclLib, 
         return -1;
     }
     std::array<uint8_t, DSA_RMT_EID_LEN> eid{};
-    if (DsaRmtResolveEid(rootinfoPath, static_cast<uint32_t>(phyId), eid) != 0) {
+    if (DsaRmtResolveEid(rootinfoPath, static_cast<uint32_t>(phyId), eid, eidLayer) != 0) {
         printf("[server][ERROR] EID resolve failed, phyId=%d rootinfo=%s\n", phyId, rootinfoPath.c_str());
         return -1;
     }
-    printf("[server] EID resolved, deviceId=%d phyId=%d eid=%s\n", deviceId, phyId,
-           DsaRmtEidToString(eid).c_str());
+    printf("[server] EID resolved, deviceId=%d phyId=%d eid=%s (layer=%u)\n", deviceId, phyId,
+           DsaRmtEidToString(eid).c_str(), eidLayer);
 
     // desc 构建（DEVICE + EID + 拓扑四元组；缺拓扑字段时握手无法推进，容忍降级为 0）
     if (EndpointDescInit(&localDesc_, 1) != 0) {
@@ -176,7 +184,47 @@ int RmtServerLink::Init(const std::string &hcommLib, const std::string &aclLib, 
     return 0;
 }
 
-int RmtServerLink::AllocSeg(uint64_t sizeBytes)
+// 解析 /proc/self/numa_maps 中包含 addr 的 VMA，抽取各 NUMA 节点落页数（非致命诊断）：
+// 行按地址升序，取起始地址不大于 addr 的最后一行；令牌形如 N<idx>=<pages>。
+static void ReadSegNumaStats(uint64_t addr, char *out, size_t outLen)
+{
+    out[0] = '\0';
+    FILE *fp = fopen("/proc/self/numa_maps", "r");
+    if (fp == nullptr) {
+        return;
+    }
+    char line[1024];
+    char vma[1024] = "";
+    uint64_t vmaStart = 0;
+    bool found = false;
+    while (fgets(line, sizeof(line), fp) != nullptr) {
+        const uint64_t start = strtoull(line, nullptr, 16);
+        if (start > addr) {
+            break;
+        }
+        if (!found || start >= vmaStart) {
+            found = true;
+            vmaStart = start;
+            (void)snprintf(vma, sizeof(vma), "%s", line);
+        }
+    }
+    (void)fclose(fp);
+    if (!found) {
+        return;
+    }
+    size_t pos = 0;
+    for (char *tok = strtok(vma, " \t\n"); tok != nullptr; tok = strtok(nullptr, " \t\n")) {
+        if (tok[0] == 'N' && strchr(tok, '=') != nullptr) {
+            const int n = snprintf(out + pos, outLen - pos, "%s%s", pos == 0 ? "" : " ", tok);
+            if (n <= 0 || static_cast<size_t>(n) >= outLen - pos) {
+                break;
+            }
+            pos += static_cast<size_t>(n);
+        }
+    }
+}
+
+int RmtServerLink::AllocSeg(uint64_t sizeBytes, SegKind kind, int32_t numaNode)
 {
     if (sizeBytes == 0) {
         printf("[server][ERROR] seg size must be positive\n");
@@ -184,15 +232,87 @@ int RmtServerLink::AllocSeg(uint64_t sizeBytes)
     }
     const uint64_t align = 2ULL * 1024 * 1024;
     const uint64_t aligned = (sizeBytes + align - 1) / align * align;
-    if (fnMalloc(&segPtr_, static_cast<size_t>(aligned), 0) != 0 || segPtr_ == nullptr) {
-        printf("[server][ERROR] aclrtMalloc failed, size=%llu aligned=%llu\n",
-               static_cast<unsigned long long>(sizeBytes), static_cast<unsigned long long>(aligned));
-        return -1;
+    segKind_ = kind;
+    const char *kindName = "hbm";
+    if (kind == SegKind::SEG_HBM) {
+        if (numaNode >= 0) {
+            printf("[server][ERROR] numa binding only applies to host segments\n");
+            return -1;
+        }
+        if (fnMalloc(&segPtr_, static_cast<size_t>(aligned), 0) != 0 || segPtr_ == nullptr) {
+            printf("[server][ERROR] aclrtMalloc failed, size=%llu aligned=%llu\n",
+                   static_cast<unsigned long long>(sizeBytes), static_cast<unsigned long long>(aligned));
+            return -1;
+        }
+        segBase_ = reinterpret_cast<uint64_t>(segPtr_);
+    } else {
+        kindName = "host";
+        void *base = mmap(nullptr, static_cast<size_t>(aligned), PROT_READ | PROT_WRITE,
+                          MAP_ANONYMOUS | MAP_PRIVATE | MAP_HUGETLB, -1, 0);
+        if (base == MAP_FAILED) {
+            base = mmap(nullptr, static_cast<size_t>(aligned), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE,
+                        -1, 0);
+        }
+        if (base == MAP_FAILED) {
+            printf("[server][ERROR] mmap failed, aligned=%llu\n", static_cast<unsigned long long>(aligned));
+            return -1;
+        }
+        segPtr_ = base;
+        segBase_ = reinterpret_cast<uint64_t>(base);
+        if (numaNode >= 0) {
+            unsigned long nodemask = 1UL << static_cast<unsigned long>(numaNode);
+            if (syscall(SYS_mbind, base, static_cast<size_t>(aligned), MPOL_BIND, &nodemask,
+                        sizeof(unsigned long) * 8, 0UL) != 0) {
+                printf("[server][ERROR] mbind to numa node %d failed, errno=%d\n", numaNode, errno);
+                (void)munmap(segPtr_, static_cast<size_t>(aligned));
+                segPtr_ = nullptr;
+                segBase_ = 0;
+                return -1;
+            }
+        }
+        if (halLib_ == nullptr) {
+            halLib_ = dlopen("libascend_hal.so", RTLD_NOW | RTLD_NODELETE);
+            if (halLib_ == nullptr) {
+                printf("[server][ERROR] dlopen libascend_hal.so failed: %s\n", dlerror());
+                (void)munmap(segPtr_, static_cast<size_t>(aligned));
+                segPtr_ = nullptr;
+                segBase_ = 0;
+                return -1;
+            }
+            fnHalHostRegister = reinterpret_cast<decltype(fnHalHostRegister)>(
+                dlsym(halLib_, "halHostRegister"));
+            fnHalHostUnregisterEx = reinterpret_cast<decltype(fnHalHostUnregisterEx)>(
+                dlsym(halLib_, "halHostUnregisterEx"));
+            if (fnHalHostRegister == nullptr || fnHalHostUnregisterEx == nullptr) {
+                printf("[server][ERROR] dlsym halHostRegister/halHostUnregisterEx failed\n");
+                (void)munmap(segPtr_, static_cast<size_t>(aligned));
+                segPtr_ = nullptr;
+                segBase_ = 0;
+                return -1;
+            }
+        }
+        void *dva = nullptr;
+        if (fnHalHostRegister(segPtr_, aligned, HOST_MEM_MAP_DEV, static_cast<uint32_t>(deviceId_), &dva) != 0 ||
+            dva == nullptr) {
+            printf("[server][ERROR] halHostRegister failed, aligned=%llu\n",
+                   static_cast<unsigned long long>(aligned));
+            (void)munmap(segPtr_, static_cast<size_t>(aligned));
+            segPtr_ = nullptr;
+            segBase_ = 0;
+            return -1;
+        }
+        segBase_ = reinterpret_cast<uint64_t>(dva);
     }
-    segBase_ = reinterpret_cast<uint64_t>(segPtr_);
     segSize_ = aligned;
-    printf("[server] seg alloc ok, base=0x%llx size=%llu mem=hbm\n", static_cast<unsigned long long>(segBase_),
-           static_cast<unsigned long long>(segSize_));
+    char numaSuffix[192] = "";
+    if (numaNode >= 0) {
+        char stats[128] = "";
+        ReadSegNumaStats(reinterpret_cast<uint64_t>(segPtr_), stats, sizeof(stats));
+        (void)snprintf(numaSuffix, sizeof(numaSuffix), " numa-node=%d (%s)",
+                       numaNode, stats[0] != '\0' ? stats : "numa stats unavailable");
+    }
+    printf("[server] seg alloc ok, base=0x%llx size=%llu mem=%s%s\n", static_cast<unsigned long long>(segBase_),
+           static_cast<unsigned long long>(segSize_), kindName, numaSuffix);
     return 0;
 }
 
@@ -209,8 +329,8 @@ int RmtServerLink::BuildSessionEndpoints(ServerSession &s, const DsaRmtHello &he
     char memTag[64];
     (void)snprintf(memTag, sizeof(memTag), "%s_seg", tag_.c_str());
     CommMem mem{};
-    mem.type = COMM_MEM_TYPE_DEVICE;
-    mem.addr = segPtr_;
+    mem.type = (segKind_ == SegKind::SEG_HOST) ? COMM_MEM_TYPE_HOST : COMM_MEM_TYPE_DEVICE;
+    mem.addr = reinterpret_cast<void *>(segBase_);
     mem.size = segSize_;
     for (uint32_t g = 0; g < s.nCores; ++g) {
         HcommResult ret = fnMemReg(s.endpoints[g], memTag, &mem, &s.memHandles[g]);
@@ -433,7 +553,14 @@ int RmtServerLink::ServeSession(int connFd)
 void RmtServerLink::Close()
 {
     if (segPtr_ != nullptr) {
-        (void)fnFree(segPtr_);
+        if (segKind_ == SegKind::SEG_HOST) {
+            if (fnHalHostUnregisterEx != nullptr) {
+                (void)fnHalHostUnregisterEx(segPtr_, static_cast<uint32_t>(deviceId_), HOST_MEM_MAP_DEV);
+            }
+            (void)munmap(segPtr_, static_cast<size_t>(segSize_));
+        } else {
+            (void)fnFree(segPtr_);
+        }
         segPtr_ = nullptr;
         segBase_ = 0;
         segSize_ = 0;

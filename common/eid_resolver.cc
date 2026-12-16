@@ -54,6 +54,50 @@ std::string ReadFile(const std::string &path)
     ss << f.rdbuf();
     return ss.str();
 }
+
+// CLOS 段（net_layer:1）内按 plane_id 选取聚合 EID：段起点为 "net_layer":1 标记，
+// 终点为下一个 "net_layer" 标记或块尾；条目按 "addr_type" 切分，取含目标
+// "plane_id" 的条目内 "addr" 的引号值。
+int ResolveClosPlaneEid(const std::string &block, uint32_t phyDeviceId, uint32_t planeId,
+                        std::array<uint8_t, DSA_RMT_EID_LEN> &eid)
+{
+    const size_t closMark = block.find("\"net_layer\":1");
+    if (closMark == std::string::npos) {
+        printf("[dsa_rmt][ERROR] device_id %u: no CLOS (net_layer:1) section in rootinfo block\n",
+               phyDeviceId);
+        return -1;
+    }
+    const size_t nextLayer = block.find("\"net_layer\"", closMark + 1);
+    const size_t closEnd = (nextLayer == std::string::npos) ? block.size() : nextLayer;
+    const std::string clos = block.substr(closMark, closEnd - closMark);
+    const std::string planeKey = "\"plane_id\":\"" + std::to_string(planeId) + "\"";
+    size_t pos = 0;
+    while ((pos = clos.find("\"addr_type\"", pos)) != std::string::npos) {
+        const size_t next = clos.find("\"addr_type\"", pos + 1);
+        const size_t end = (next == std::string::npos) ? clos.size() : next;
+        const std::string entry = clos.substr(pos, end - pos);
+        if (entry.find(planeKey) != std::string::npos) {
+            const size_t addrKey = entry.find("\"addr\"");
+            if (addrKey == std::string::npos) {
+                printf("[dsa_rmt][ERROR] device_id %u: CLOS plane_id %u entry has no addr key\n",
+                       phyDeviceId, planeId);
+                return -1;
+            }
+            const size_t q1 = entry.find('"', addrKey + 6);
+            const size_t q2 = (q1 == std::string::npos) ? std::string::npos : entry.find('"', q1 + 1);
+            if (q1 == std::string::npos || q2 == std::string::npos) {
+                printf("[dsa_rmt][ERROR] device_id %u: malformed addr value in CLOS plane_id %u entry\n",
+                       phyDeviceId, planeId);
+                return -1;
+            }
+            return ParseHexEid(entry.substr(q1 + 1, q2 - q1 - 1), eid);
+        }
+        pos = end;
+    }
+    printf("[dsa_rmt][ERROR] device_id %u: CLOS section has no entry with plane_id=%u\n",
+           phyDeviceId, planeId);
+    return -1;
+}
 }  // namespace
 
 std::string DsaRmtEidToString(const std::array<uint8_t, DSA_RMT_EID_LEN> &eid)
@@ -69,15 +113,18 @@ std::string DsaRmtEidToString(const std::array<uint8_t, DSA_RMT_EID_LEN> &eid)
 }
 
 int DsaRmtResolveEid(const std::string &rootinfoPath, uint32_t phyDeviceId,
-                     std::array<uint8_t, DSA_RMT_EID_LEN> &eid)
+                     std::array<uint8_t, DSA_RMT_EID_LEN> &eid, uint32_t eidLayer)
 {
     eid.fill(0);
 
     // rootinfo 结构（hccl_rootinfo.json）：
-    //   ... "rank_list":[{ "device_id":N, "level_list":[{ "rank_addr_list":[
-    //       {"addr_type":"EID","addr":"<32hex>", ...}]}]}]
-    // 解析策略：按 "device_id" 切块，取值等于 phyDeviceId 的块内第一个
-    // addr_type 为 EID 的 addr。
+    //   ... "rank_list":[{ "device_id":N, "level_list":[{ "net_layer":0, "net_type":"TOPO_FILE_DESC",
+    //       "rank_addr_list":[{"addr_type":"EID","addr":"<32hex>",...}]},
+    //       { "net_layer":1, "net_type":"CLOS", "rank_addr_list":[
+    //       {"addr_type":"EID","addr":"<32hex>","ports":[...],"plane_id":"1|2"}]}]}]
+    // 解析策略：按 "device_id" 切块，取值等于 phyDeviceId 的块内——eidLayer=0 取
+    // 第一个 addr_type 为 EID 的 addr（直连段，现行行为）；eidLayer=1/2 取 CLOS 段
+    // 内 plane_id 匹配的聚合 EID。
     const std::string text = ReadFile(rootinfoPath);
     if (text.empty()) {
         printf("[dsa_rmt][ERROR] rootinfo not readable: %s\n", rootinfoPath.c_str());
@@ -111,6 +158,9 @@ int DsaRmtResolveEid(const std::string &rootinfoPath, uint32_t phyDeviceId,
         const size_t blockEnd = (next == std::string::npos) ? text.size() : next;
         if (devId == phyDeviceId) {
             const std::string block = text.substr(v, blockEnd - v);
+            if (eidLayer != 0) {
+                return ResolveClosPlaneEid(block, phyDeviceId, eidLayer, eid);
+            }
             const size_t eidMark = block.find("\"EID\"");
             if (eidMark == std::string::npos) {
                 printf("[dsa_rmt][ERROR] device_id %u found in rootinfo but no EID addr in its block\n",
