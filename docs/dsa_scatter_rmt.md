@@ -7,8 +7,8 @@
 
 - **块表驱动**：拷贝清单由调用方分配器给定（`src_blk_list[i] → dst_blk_list[i]`），
   两侧均为块管理池，与 vLLM PagedAttention 的块式 KV cache 布局一致；
-- **整块单 WQE**：每块 kv/rope 双区各一条 URMA 单边写（数据面对端零 CPU
-  参与），无 host 中转、无 UB staging；
+- **整块单 WQE**：每块一条 URMA 单边写（数据面对端零 CPU 参与），记录为
+  kv‖rope 拼接的连续字节串（单区布局，整块连续搬运）；
 - **原生多核**：块区间按核均分，每核独占通信通道，核间零依赖。
 
 ## 2. 接口定义
@@ -19,23 +19,21 @@
 from dsa_rmt import npu_dsa_scatter_rmt_submit
 
 handle = npu_dsa_scatter_rmt_submit(
-    src_kv, src_rope,            # 设备侧源物理块池（双池同块索引）
+    src_kv,                     # 设备侧源物理块池（rope 融入）
     src_blk_list, dst_blk_list,  # 拷贝清单（分配器给定）
-    rmt_mc_list,                 # [n_cores] 通道句柄表
-    rmt_mc_index,                # [P_dst] 目标块→段号表
-    rmt_kv_addr, rmt_rope_addr,  # [P_dst] 目标块远端基址表
+    rmt_mc_list,                # [n_cores] 通道句柄表
+    rmt_mc_index, rmt_kv_addr,  # [P_dst] 目标块段号表 / 远端基址表
 )
 ```
 
 | 参数 | 形状 / dtype | 说明 |
 | --- | --- | --- |
-| `src_kv` | `[P_src, block_size, 1, kv_dim]` fp16/bf16/int8 | 源 KV 物理块池（连续） |
-| `src_rope` | `[P_src, block_size, 1, rope_dim]` fp16/bf16 | 源 RoPE 物理块池（`P_src`/`block_size` 与 KV 池一致） |
+| `src_kv` | `[P_src, block_size, 1, kv_dim]` fp16/bf16/int8 | 源 KV 物理块池（连续）；`kv_dim` 为 kv 在前、rope 拼接在后的整条记录元素数 |
 | `src_blk_list` | `[N]` int32 | 源物理块表 |
 | `dst_blk_list` | `[N]` int32 | 目标物理块表（与 `src_blk_list` 逐位配对） |
 | `rmt_mc_list` | `[n_cores]` int64 | 每核通信通道句柄；并行核数由此推导（= 建链 `n_cores`） |
 | `rmt_mc_index` | `[P_dst]` int64 | 目标块 → 远端段号 |
-| `rmt_kv_addr` / `rmt_rope_addr` | `[P_dst]` int64 | 目标块 → 远端区基址（device VA） |
+| `rmt_kv_addr` | `[P_dst]` int64 | 目标块 → 远端记录区基址（device VA，rope 融入） |
 
 通道句柄表与远端地址表由远端内存会话下发（构造方式见仓库 README）。
 
@@ -50,7 +48,7 @@ npu_dsa_scatter_rmt_result(handle)   # 纯读校验：完成位 + 错误码
 
 ## 3. 寻址模型
 
-记 `kvBlkBytes = block_size * kv_dim * kvElemSize`（rope 同构）：
+记 `kvBlkBytes = block_size * kv_dim * kvElemSize`（整条融合记录 × block）：
 
 ```
 # 源（设备池，一跳）
@@ -61,21 +59,15 @@ dst   = rmt_kv_addr[dst_blk_list[i]]
 seg   = rmt_mc_index[dst_blk_list[i]]      # get_handle_ref 的 channel_idx
 ```
 
-每块搬运 kv、rope 各一条 WQE（`rope` 区为空时只搬 kv）。非法表项（`src_blk ≥ P_src`
-或 `dst_blk ≥ P_dst` 或负值）报 `0x1xx`——显式拷贝清单中的非法项为调用方错误，
-不静默丢写。
+每块单条 WQE 整块搬运。非法表项（`src_blk ≥ P_src` 或 `dst_blk ≥ P_dst` 或
+负值）报 `0x1xx`——显式拷贝清单中的非法项为调用方错误，不静默丢写。
 
 ## 4. 数据类型与对齐约束
 
-| kv / rope dtype 组合 | kvElemSize / ropeElemSize |
-| --- | --- |
-| fp16 / fp16 | 2 / 2 |
-| bf16 / bf16 | 2 / 2 |
-| int8 / bf16 | 1 / 2 |
-
-- 单条记录字节数须 32B 对齐：`kv_dim * kvElemSize % 32 == 0`（rope 同构）；
+- 记录单 dtype（整条 kv‖rope 记录同 dtype）：fp16 / bf16 / int8；
+- 单条记录字节数须 32B 对齐：`kv_dim * kvElemSize % 32 == 0`；
 - 全部表张量连续、同 device；`src_blk_list`/`dst_blk_list` 等长 int32；
-  `rmt_mc_index`/`rmt_kv_addr`/`rmt_rope_addr` 等长 int64。
+  `rmt_mc_index`/`rmt_kv_addr` 等长 int64。
 
 ## 5. 多核并行模型
 
@@ -94,8 +86,7 @@ seg   = rmt_mc_index[dst_blk_list[i]]      # get_handle_ref 的 channel_idx
 | 错误码段 | 含义 | 编码 |
 | --- | --- | --- |
 | `0x1xx` | 块表项非法 | `[16:24]`=1 源侧 / 2 目标侧，低 8 位块序低位 |
-| `0x2xx` | KV 块 WQE 追加失败 | 低 8 位块序低位，`[16:24]` 通信库返回码 |
-| `0x3xx` | RoPE 块 WQE 追加失败 | 同上 |
+| `0x2xx` | 块 WQE 追加失败 | 低 8 位块序低位，`[16:24]` 通信库返回码 |
 | `0x4xx` | batch_commit 失败 | `[16:24]` 通信库返回码 |
 | `0x5xx` | drain 失败 | 同上 |
 
@@ -109,8 +100,8 @@ from dsa_rmt import npu_dsa_scatter_rmt_submit, npu_dsa_scatter_rmt_result
 
 # 源池与拷贝清单由调用方构造；通道/地址表来自远端内存会话（见 README）
 h = npu_dsa_scatter_rmt_submit(
-    src_kv, src_rope, src_blk_list, dst_blk_list,
-    rmt_mc_list, rmt_mc_index, rmt_kv_addr, rmt_rope_addr)
+    src_kv, src_blk_list, dst_blk_list,
+    rmt_mc_list, rmt_mc_index, rmt_kv_addr)
 torch.npu.synchronize()
 npu_dsa_scatter_rmt_result(h)
 ```
@@ -120,7 +111,7 @@ npu_dsa_scatter_rmt_result(h)
 ## 8. 性能特征
 
 - 单边写：对端数据面零 CPU 参与，写路径只有 client 侧 AIV；
-- 整块单 WQE（kv = 128KB、rope = 16KB 量级）：WQE 条数比逐 token 提交少约
-  两个数量级，批量缓冲满 32 WQEBB 一次 `batch_commit`，在途达 512 条自动界护
-  `drain`（拷贝清单长度无上界时防 SQ/CQ 溢出），收尾一次 `drain`；
+- 整块单 WQE（128KB 量级）：WQE 条数比逐 token 提交少约两个数量级，批量缓冲
+  满 32 WQEBB 一次 `batch_commit`，在途达 512 条自动界护 `drain`（拷贝清单
+  长度无上界时防 SQ/CQ 溢出），收尾一次 `drain`；
 - GM 直读直写：无 UB staging、无额外拷贝。

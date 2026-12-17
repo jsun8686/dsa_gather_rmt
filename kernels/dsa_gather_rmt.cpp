@@ -6,18 +6,20 @@
  * staging、无 host 中转）。
  *
  * 寻址：源 = pool_entry 两跳（batch 行 → 稳定池行 → 源物理块），目标 = slot 一跳
- * （batch 行 → 目标物理块）。合法性三层校验（索引非负 / 逻辑块不越表宽 / 物理块不越池）
- * 加 miss_mask 唯一闸门，全部在 AIV 上完成：非法或未 miss 的 pair 零搬运、不报错。
- * 解析热路径：miss 闸门前置（非命中 pair 一次读即出局、零除法）；reqId 命中
- * 路径单次软除（实测优于增量游标：游标寄存器代价 ~26ns/miss 高于软除 ~20ns，
- * 故不引入游标）；blockSize 移位几何（2 的幂，host 层校验保证）；块级解析微
- * 缓存（源 (reqId,srcLogical)→{基址,段号}、请求级 poolEntry、目标 dstLogical
- * →dstBlk，命中免五表串行读链，请求切换三键同失）；chunk 稀疏分级（向量
- * Compare+GatherMask 预扫计数并紧凑{下标,topk,slots}，全命中 chunk 直通免逐
- * pair mask 读、部分命中只迭代命中项——零路径标量开销向量化摊零，仅 UB 路径）；
- * ② 4 路批量展开（同序先解析后投递：后继 pair 的 UB 读延迟与前驱解析/投递
- * 时序互叠，解析调用序不变故微缓存演化不变；投递错误出循环统一回写——错误
- * 后仅延迟 finish、无任何后续副作用）。
+ * （batch 行 → 目标物理块）。合法性三层校验（索引非负 / 逻辑块不越表宽 / 物理块
+ * 不越池）加 miss_mask 唯一闸门，全部在 AIV 上完成：非法或未 miss 的 pair 零搬运、
+ * 不报错。
+ * 解析流水线（UB 路径；表尺寸超预算时回退 GM 直读路径）：
+ *   1. 表常驻 UB，pair 流按 chunk 双缓冲预取（RmtUbInit / RmtPrefetchChunk）；
+ *   2. chunk 向量预扫分级：mask 压缩成位图，GatherMask 保序紧凑 {下标, topk,
+ *      slots}——全命中 chunk 直通（免逐 pair mask 读），部分命中只迭代命中项，
+ *      非命中 pair 的标量开销向量化摊零（RmtCompactChunk）；
+ *   3. 块级解析微缓存：(reqId,srcLogical)→{源块基址,段号}、请求级 poolEntry、
+ *      (reqId,dstLogical)→dstBlk，键命中免表读链，请求切换键失效（RmtResolveCache）；
+ *   4. 4 路批量展开：同序先解析后投递，跨 pair 的 UB 读延迟与解析/投递时序互叠，
+ *      解析调用序与逐对处理一致，投递错误出循环统一回写（RmtResolveHit / 主循环）。
+ * 热路径几何：miss 闸门前置（非命中 pair 一次读即出局、零除法）；reqId 命中路径
+ * 单次软除；blockSize 移位几何（2 的幂，host 层校验保证）。
  * 搬运：asc::asccomm<UB_CTP> 批量 read_nbi（单记录单 SGE WQE = 1 WQEBB，批量缓冲满
  * 32 条 batch_commit，在途达 512 条界护 Drain，收尾一次 Drain）。单记录单流提交，
  * CQE 顺序自洽。
@@ -96,9 +98,9 @@ struct RmtUbCache {
     LocalTensor<int64_t> kvAddr;
     RmtChunkBuf a;
     RmtChunkBuf b;
-    // ③ 稀疏分级（VECCALC：向量写、标量读，V_S 同步交接）
-    TBuf<TPosition::VECCALC> bArange;     // 常量 0..chunkElems-1（init 一次，GatherMask 下标源）
-    TBuf<TPosition::VECCALC> bCmp;        // 压缩位图（每 lane 1bit，chunkElems/8 字节）
+    // chunk 预扫工作区（VECCALC：向量写、标量读，V_S 同步交接）
+    TBuf<TPosition::VECCALC> bArange;     // 常量下标 0..chunkElems-1（init 一次，GatherMask 源）
+    TBuf<TPosition::VECCALC> bCmp;        // mask 压缩位图（每 lane 1bit）
     TBuf<TPosition::VECCALC> bIdx;        // 紧凑原始下标（GatherMask 保序）
     TBuf<TPosition::VECCALC> bCTopk;      // 紧凑 topk
     TBuf<TPosition::VECCALC> bCSlots;     // 紧凑 slots
@@ -110,12 +112,11 @@ struct RmtUbCache {
 };
 
 // 块级解析微缓存（寄存器级）：源侧 (reqId,srcLogical)→{源块基址,段号}、请求级
-// poolEntry、目标侧 (reqId,dstLogical)→dstBlk。命中时跳过 poolIdx→hostTbl→chIdx/
-// kvAddr/resTbl 串行 UB 读链（topk 块聚簇时 ~127/128 命中；均匀步长 31/32）。键
-// 失配才走原三级校验并回填。语义透明：缓存值均为回填时已通过校验的表事实（表
-// kernel 期间只读，与 UB 表缓存同一不可变假设），失败 pair 不回填、逐 pair 重走
-// 原校验；请求切换时三键连同 poolEntry 同失，杜绝跨请求脏命中。键哨兵
-// 0xFFFFFFFF/-1 不可达：UB 路径受 192KB 预算约束，numRequests/两表宽 ≤ 48K。
+// poolEntry、目标侧 (reqId,dstLogical)→dstBlk。键命中时免 poolIdx→hostTbl→chIdx/
+// kvAddr/resTbl 表读链，键失配才走三级校验并回填；请求切换时三键连同 poolEntry
+// 同失，杜绝跨请求脏命中。语义透明：缓存值均为回填时已通过校验的表事实（表
+// kernel 期间只读），校验失败的 pair 不回填。键哨兵 0xFFFFFFFF/-1 不可达——UB
+// 路径表缓存受 192KB 预算约束，numRequests 与两表宽均 ≤ 48K。
 struct RmtResolveCache {
     uint32_t reqId = 0xFFFFFFFFU;       // 共享请求键
     int32_t poolEntry = -1;             // 池行（reqId 键匹配时有效，-1=未填）
@@ -155,9 +156,9 @@ static inline __aicore__ bool RmtUbInit(TPipe &pipe, RmtUbCache &c, const DsaGat
     const uint64_t hostElems = RmtRoundUp(static_cast<uint64_t>(args->hostPoolCapacity) * args->hostTableWidth, 8);
     const uint64_t blkElems = RmtRoundUp(args->hostBlkNum, 4);
     const uint64_t chunkElems = RmtRoundUp(DSA_RMT_CHUNK_PAIRS, 8);
-    const uint64_t cmpBytes = RmtRoundUp(chunkElems / 8, 32);  // ③ 位图 + 对齐余量
+    const uint64_t cmpBytes = RmtRoundUp(chunkElems / 8, 32);  // 位图 + 对齐余量
     const uint64_t total = (poolElems + resElems + hostElems) * 4 + blkElems * 8 * 2 + chunkElems * 4 * 3 * 2 +
-                           chunkElems * 4 * 4 + cmpBytes;  // ③ 追加 arange+三紧凑流
+                           chunkElems * 4 * 4 + cmpBytes;  // 预扫工作区（arange + 三紧凑流 + 位图）
     if (poolElems == 0 || resElems == 0 || hostElems == 0 || blkElems == 0 || total > DSA_RMT_UB_TABLE_BUDGET) {
         return false;
     }
@@ -198,12 +199,12 @@ static inline __aicore__ bool RmtUbInit(TPipe &pipe, RmtUbCache &c, const DsaGat
     RmtCopyTensor(c.hostTbl, args->hostBlockTable, static_cast<uint32_t>(hostElems));
     RmtCopyTensor(c.chIdx, args->rmtChannelIdx, static_cast<uint32_t>(blkElems));
     RmtCopyTensor(c.kvAddr, args->rmtKvAddr, static_cast<uint32_t>(blkElems));
-    for (uint32_t k = 0; k < chunkElems; k++) {  // ③ 常量下标源（一次构建）
+    for (uint32_t k = 0; k < chunkElems; k++) {  // 常量下标源（一次构建）
         c.arange.SetValue(k, static_cast<int32_t>(k));
     }
     SetFlag<HardEvent::MTE2_V>(0);
     WaitFlag<HardEvent::MTE2_V>(0);
-    SetFlag<HardEvent::S_V>(0);  // ③ 标量写 arange → 向量读可见
+    SetFlag<HardEvent::S_V>(0);  // 标量写 arange → 向量读可见
     WaitFlag<HardEvent::S_V>(0);
     return true;
 }
@@ -216,15 +217,13 @@ static __aicore__ inline void RmtPrefetchChunk(const DsaGatherRmtArgs *args, Rmt
     RmtCopyTensor(cb.mask, args->missMask + start * 4, elems);
 }
 
-// ③ chunk 稀疏分级预扫：mask 向量比较成压缩位图，GatherMask 保序紧凑原始下标
-// 并回带计数；部分命中再紧凑 topk/slots（全命中 chunk 直通路径不用，不填）。
-// 返回 chunk 内命中数。Compares 长度按 int32 向量重复拍 64 对齐（[elems,alignLen)
-// 尾部为预取未覆盖的 UB 残值，位图可能非零但 GatherMask len=elems 不取）；位图/
-// 紧凑流 VECCALC 向量写，V_S 同步后标量读（事件 2 专用于此，MTE2_V 0/1 归分块
-// 双缓冲）。API 形制对齐 bsa_select_block_mask 同族先例（Compares/GatherMask/
-// PipeBarrier/V_S）。elems 必须与本 chunk 预取长度一致（RoundUp(ce-cs,8)）。
-// pattern 视图宽须等于 data 元素宽（CANN 9.3 硬约束：int32 data 配 uint32 pattern，
-// 同一 packed 位图的更宽视图；fp16 data 才配 uint16——bsa 先例即此）。
+// chunk 向量预扫：mask 比较成压缩位图，GatherMask 保序紧凑原始下标并回带计数；
+// 部分命中再紧凑 topk/slots（全命中 chunk 走直通路径，不填）。返回 chunk 内命中
+// 数。约束：Compares 长度按 64 对齐（[elems,alignLen) 尾部为 UB 残值，位图可能
+// 非零，GatherMask len=elems 不取）；GatherMask pattern 视图宽须等于 data 元素宽
+// （int32 data 配 uint32 pattern）；位图/紧凑流为 VECCALC 向量写，V_S 同步后标量
+// 读（事件 2，MTE2_V 0/1 归分块双缓冲）；elems 须与本 chunk 预取长度一致
+// （RoundUp(ce-cs,8)）。
 static inline __aicore__ uint64_t RmtCompactChunk(RmtUbCache &c, RmtChunkBuf &cb, uint32_t elems)
 {
     const uint32_t alignLen = static_cast<uint32_t>(RmtRoundUp(elems, 64));
@@ -243,10 +242,10 @@ static inline __aicore__ uint64_t RmtCompactChunk(RmtUbCache &c, RmtChunkBuf &cb
     return cnt;
 }
 
-// 三层校验 + miss 闸门；返回 false 表示本 pair 不搬运。
-// miss 闸门前置：非命中 pair 一次读即出局（零除法）；reqId 命中路径单次软除
-// （增量游标实测不抵寄存器代价，不引入）；kvRecBytes/bs 几何外提传入
-// （blockSize 为 2 的幂，host 层校验保证，div/mod 换移位/与）。
+// 三层校验 + miss 闸门（GM 直读回退路径，表超 UB 预算时启用）；返回 false 表示
+// 本 pair 不搬运。miss 闸门前置：非命中 pair 一次读即出局（零除法、零表访问）；
+// kvRecBytes/bs 几何外提传入（blockSize 为 2 的幂，host 层校验保证，div/mod 换
+// 移位/与）。
 static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint64_t pair,
                                              uint64_t kvRecBytes, uint32_t bsShift, uint32_t bsMask,
                                              RmtPairInfo &out)
@@ -292,9 +291,9 @@ static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint6
     return true;
 }
 
-// ③ 命中项解析共享体：miss 闸门在入口侧完成（直通分支=向量计数证明全命中、
-// 紧凑分支=GatherMask 按位图选出恒命中），故体内无 mask 读；token/slot 负值
-// 校验、三级校验、块级微缓存语义与逐 pair 直排版完全一致。
+// 命中项解析（UB 路径共享体）：miss 闸门在入口侧完成——直通分支由向量计数证
+// 明全命中、紧凑分支由位图选出恒命中，体内无 mask 读；token/slot 非负校验、
+// 三级校验与块级微缓存见函数体。
 static inline __aicore__ bool RmtResolveHit(const DsaGatherRmtArgs *args, uint64_t pair, int32_t token,
                                             int32_t slot, RmtUbCache &c, uint64_t kvRecBytes, uint32_t bsShift,
                                             uint32_t bsMask, RmtResolveCache &rc, RmtPairInfo &out)
@@ -522,9 +521,9 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
             }
             const uint64_t lo = (pairBegin > cs) ? pairBegin : cs;
             const uint64_t hi = (pairEnd < ce) ? pairEnd : ce;
-            // ③ 分级 + ② 4 路展开：同序先解析后投递（后继 pair 的 UB 读延迟与前驱
-            // 解析/投递互叠；解析调用序与逐 pair 版完全一致 → 微缓存演化不变）；投递
-            // 错误置 ecErr 出循环统一回写（错误后仅延迟 finish，无后续投递/提交）。
+            // chunk 分级 + 4 路批量展开：同序先解析后投递（后继 pair 的 UB 读延迟
+            // 与前驱解析/投递时序互叠，解析调用序与逐对处理一致）；投递错误置
+            // ecErr 出循环统一回写，出错后无后续投递/提交。
             const uint32_t elems = static_cast<uint32_t>(RmtRoundUp(ce - cs, 8));  // 与本 chunk 预取一致
             const uint64_t cnt = RmtCompactChunk(cache, *cur, elems);
             uint64_t ecErr = 0;
@@ -680,7 +679,7 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
                     ++k;
                 }
             }
-            if (ecErr != 0) {  // 统一错误回写（出错误后无后续投递/提交，与逐对版同点终止）
+            if (ecErr != 0) {  // 统一错误回写（出错后无后续投递/提交）
                 DsaRmtStatusFinish(w, ecErr);
                 DsaRmtKernelEpilogue();
                 return;

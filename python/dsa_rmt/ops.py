@@ -23,7 +23,7 @@ import dsa_rmt_ext._dsa_rmt as _dsa_rmt
 
 _STATUS_POOL_SLOTS = 48  # 每 device 池化槽数（64B/槽；block_dim 单次全占池深）
 
-_DTYPES = {torch.float16, torch.bfloat16, torch.int8}  # 单记录单 dtype（int8/bf16 混合布局废弃）
+_DTYPES = {torch.float16, torch.bfloat16, torch.int8}  # 单记录单 dtype
 
 # status 槽池：device index -> [base_addr, cursor]；图外首次分配后地址终身固定
 _STATUS_POOL = {}

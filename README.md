@@ -23,7 +23,8 @@ server/    dsa_pool_server：极简远端内存 peer（HBM 段 + 建链，无池
 ext/       dsa_rmt_ext._dsa_rmt：client 建链 + 算子 pybind 绑定（单模块）
 python/    dsa_rmt 包：torch 两件套原语（ops.py）+ RmtPool 会话门面（pool.py）
 tests/     test_dsa_rmt.py：round-trip 一致性 + eager/graph 性能 + 多核矩阵
-docs/      算子文档
+           bench_io.py：IO 矩阵基准（介质 × block-dim × 单记录字节 → IOPS/带宽）
+docs/      算子文档 + IO 性能报告
 ```
 
 ## Python 接口
@@ -34,15 +35,16 @@ docs/      算子文档
   纯提交 + `*_result` 纯读校验（图捕获区间内只调 submit，回放后 synchronize →
   result）；算子语义/参数表见 `docs/`。
 - **会话门面**（`dsa_rmt.pool.RmtPool`）：远端内存会话全生命周期（建链/表固化/
-  分片搬运/销毁），面向单段恒等双区布局（`[kv 区 P 块][rope 区 P 块]`）：
+  分片搬运/销毁），面向单段恒等布局（rope 融入 kv 记录：`kv_dim` 为 kv 在前、
+  rope 拼接在后的整条记录元素数）：
 
 ```python
 from dsa_rmt import RmtPool
 
 pool = RmtPool(server_ip, 27000, device_id=1, n_cores=4)
 pool.create(hbm_addr, hbm_size, "build/kernel/dsa_rmt_kernel.o")   # 建链 + fatbin 装载
-pool.bind_layout(block_size=128, kv_dim=512, rope_dim=64)          # 固化块布局与地址表
-pool.scatter(src_kv, src_rope, src_blk_list, wait=True)            # 块表写（自动分片）
+pool.bind_layout(block_size=128, kv_dim=576)                       # 固化块布局与地址表（kv 512 + rope 64）
+pool.scatter(src_kv, src_blk_list, wait=True)                      # 块表写（自动分片）
 pool.destroy()
 ```
 
@@ -94,5 +96,5 @@ python -m tests.test_dsa_rmt --server <ip>:27000 --device 1 --block-dim 8 \
 
 - 每核 64B 槽：`word0 = (doneSeq<<32)|errCode`、`word1 = 搬运作数`；
   非终态低 32 位为阶段码（E2=INIT / E3=QUEUE / E4=COMMIT，超时定位用）。
-- 错误码分段：`0x1xx` 参数、`0x2xx/0x3xx` WQE 追加、`0x4xx` commit、`0x5xx` drain
+- 错误码分段：`0x1xx` 参数、`0x2xx` WQE 追加、`0x4xx` commit、`0x5xx` drain
   （`[16:24]` 为通信库返回码）。

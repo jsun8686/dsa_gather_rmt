@@ -31,8 +31,7 @@ class RmtPool:
 
     def __init__(self, server_ip: str, server_port: int, device_id: int, n_cores: int = 1,
                  acl_lib: str = "libascendcl.so", hcomm_lib: str = "libhcomm.so",
-                 rootinfo_path: str = "/etc/hccl_rootinfo.json", timeout_sec: float = 120.0,
-                 eid_layer: int = 0):
+                 rootinfo_path: str = "/etc/hccl_rootinfo.json", timeout_sec: float = 120.0):
         if _dsa_rmt is None:
             raise RuntimeError("dsa_rmt_ext not installed (NPU host only)")
         self.server_ip = server_ip
@@ -43,7 +42,6 @@ class RmtPool:
         self.hcomm_lib = hcomm_lib
         self.rootinfo_path = rootinfo_path
         self.timeout_sec = timeout_sec
-        self.eid_layer = eid_layer  # EID 选层（0 直连 / 1 CLOS plane1 / 2 CLOS plane2），双侧需一致
         self.mc = []             # [n_cores] 每核 multi_channel_handle（u64 device 地址）
         self.mc_table = None     # int64 [n_cores] device 常驻表（内核 rmtMultiChannels）
         self.seg_base = 0
@@ -64,8 +62,7 @@ class RmtPool:
             raise RuntimeError("pool already created")
         if self.n_cores < 1 or self.n_cores > 48:
             raise ValueError("n_cores must be in [1,48], got %d" % self.n_cores)
-        _dsa_rmt.init(self.device_id, self.rootinfo_path, self.acl_lib, self.hcomm_lib,
-                      self.n_cores, self.eid_layer)
+        _dsa_rmt.init(self.device_id, self.rootinfo_path, self.acl_lib, self.hcomm_lib, self.n_cores)
         _dsa_rmt.mem_reg(hbm_addr, hbm_size, "dsa_rmt_hbm")
         try:
             mc, seg_base, seg_size, _port_base, _tag = _dsa_rmt.link(self.server_ip, self.server_port)

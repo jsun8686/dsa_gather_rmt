@@ -15,7 +15,7 @@
 用法：python -m tests.test_dsa_rmt --server <ip:port> --device 1
     [--bs 4 --query-count 256 --key-len 4096 --misses-per-req 64]
     [--block-dim 1] [--mode eager|graph|both] [--repeat 10] [--perm]
-    [--kv-dim 512 --rope-dim 64] [--eid-layer 0|1|2]
+    [--kv-dim 512 --rope-dim 64]
 
 多核矩阵（外层循环，每 bd 独立进程规避进程内多池的设备状态残留）：
     for bd in 1 2 4 8; do python -m tests.test_dsa_rmt --server ... --block-dim $bd; done
@@ -170,9 +170,9 @@ def median_us(launch, repeat):
     return ts[len(ts) // 2]
 
 
-def run_point(bd, case, server_ip, server_port, device, fatbin, mode, repeat, eid_layer=0):
+def run_point(bd, case, server_ip, server_port, device, fatbin, mode, repeat):
     """单 (bd, mode) 点：建池 → 导出 → gather 对拍 → 性能。"""
-    pool = RmtPool(server_ip, server_port, device, n_cores=bd, eid_layer=eid_layer)
+    pool = RmtPool(server_ip, server_port, device, n_cores=bd)
     try:
         pool.create(case["hbm"].data_ptr(), case["hbm"].numel() * 2, fatbin)
         case["seg_base"] = pool.seg_base
@@ -233,8 +233,6 @@ def main():
     ap.add_argument("--repeat", type=int, default=10)
     ap.add_argument("--kv-dim", type=int, default=KV_DIM, help="记录 kv 段元素数（golden 分段偏移基准）")
     ap.add_argument("--rope-dim", type=int, default=ROPE_DIM, help="记录 rope 段元素数")
-    ap.add_argument("--eid-layer", type=int, default=0, choices=[0, 1, 2],
-                    help="EID 选层：0=直连（默认） 1=CLOS plane1 双口 2=CLOS plane2 六口，须与 server 一致")
     args = ap.parse_args()
     assert args.query_count > 0 and args.key_len % BLOCK_SIZE == 0 and \
         0 < args.misses_per_req <= args.query_count, \
@@ -260,11 +258,11 @@ def main():
     print("[test] bs=%d query_count=%d key_len=%d misses_per_req=%d → records=%d rec_bytes=%d moved=%.1f MB" % (
         args.bs, args.query_count, args.key_len, args.misses_per_req,
         case["records"], REC_BYTES, moved / 1e6))
-    print("[test] point: block_dim=%d mode=%s repeat=%d perm=%s eid_layer=%d" % (
-        bd, args.mode, args.repeat, "on" if args.perm else "off", args.eid_layer))
+    print("[test] point: block_dim=%d mode=%s repeat=%d perm=%s" % (
+        bd, args.mode, args.repeat, "on" if args.perm else "off"))
 
     res = run_point(bd, case, server_ip, int(server_port), args.device, fatbin, args.mode,
-                    args.repeat, args.eid_layer)
+                    args.repeat)
     for m, us in res.items():
         bw = moved / (us / 1e6) / 1e9
         print("[perf] bd=%d,%s,%d,%.1f,%.2f,%d,%.1f" % (bd, m, args.repeat, us, bw, case["records"], moved / 1e6))

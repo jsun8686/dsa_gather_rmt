@@ -44,11 +44,9 @@ struct ServerSession {
 
 class RmtServerLink {
 public:
-    // dlopen acl/hcomm + SetDevice + EID 解析（eidLayer 选层，语义见 eid_resolver.h）
-    // + desc 构建（不含段分配）
+    // dlopen acl/hcomm + SetDevice + EID 解析 + desc 构建（不含段分配）
     int Init(const std::string &hcommLib, const std::string &aclLib, int32_t deviceId,
-             const std::string &rootinfoPath, uint16_t portBase, const std::string &tag,
-             uint32_t eidLayer = 0);
+             const std::string &rootinfoPath, uint16_t portBase, const std::string &tag);
 
     // 段分配（2MB 对齐向上取整；HBM 走 aclrtMalloc，host 走 mmap 并经
     // halHostRegister 映射取 DVA 作注册地址；numaNode>=0 时 host 段以

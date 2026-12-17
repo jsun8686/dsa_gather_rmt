@@ -7,6 +7,8 @@ token 记录，从远端内存池批量搬回本端：
 
 - **per-token 粒度、表驱动**：源地址由两级页表（池行 → 源物理块）解析，目标地址由
   resident 页表一跳解析；
+- **单记录单 WQE**：每条记录为 kv‖rope 拼接的连续字节串（单区布局），一条
+  URMA 单边读整条搬运；
 - **URMA 单边读**：AIV 直驱远端内存（数据面对端零 CPU 参与），GM 直写本端
   物理块池，无 host 中转、无 UB staging；
 - **逐记录搬运开关**：`miss_mask` 为唯一闸门，命中/非法记录零搬运；
@@ -23,31 +25,29 @@ token 记录，从远端内存池批量搬回本端：
 from dsa_rmt import npu_dsa_gather_rmt_submit
 
 handle = npu_dsa_gather_rmt_submit(
-    resident_kv_cache, resident_rope_cache,      # 目标物理块池（原地写）
+    resident_kv,                                  # 目标物理块池（原地写，rope 融入）
     resident_block_table, host_block_table,      # 两级页表
     request_pool_indices, topk_token_positions,
     resident_slots, miss_mask,                   # 记录面
     block_size, num_requests,                    # 结构参数
-    rmt_mc_list, rmt_mc_index,                   # 通道/路由表
-    rmt_kv_addr, rmt_rope_addr,
+    rmt_mc_list, rmt_mc_index, rmt_kv_addr,      # 通道/路由/远端基址表
 )
 ```
 
 | 参数 | 形状 / dtype | 说明 |
 | --- | --- | --- |
-| `resident_kv_cache` | `[P_dst, block_size, 1, kv_dim]` fp16/bf16/int8 | 目标 KV 物理块池（连续、与本算子其余张量同 device） |
-| `resident_rope_cache` | `[P_dst, block_size, 1, rope_dim]` fp16/bf16 | 目标 RoPE 物理块池（`P_dst` 与 KV 池一致） |
+| `resident_kv` | `[P_dst, block_size, 1, kv_dim]` fp16/bf16/int8 | 目标 KV 物理块池（连续、与本算子其余张量同 device）；`kv_dim` 为 kv 在前、rope 拼接在后的整条记录元素数 |
 | `resident_block_table` | `[num_requests, W_dst]` int32 | batch 行 → 目标物理块（resident 页表） |
 | `host_block_table` | `[host_pool_capacity, W_src]` int32 | 池行 → 源物理块（远端页表） |
 | `request_pool_indices` | `[num_requests]` int32 | batch 行 → 稳定池行（两跳桥） |
 | `topk_token_positions` | `[num_requests, query_count]` int32 | 源 token 位置 |
 | `resident_slots` | `[num_requests, query_count]` int32 | 目标 slot |
 | `miss_mask` | `[num_requests, query_count]` int32 | 搬运开关（非 0 才搬运） |
-| `block_size` | int | 物理 block 的 token 数（`>0`） |
+| `block_size` | int | 物理 block 的 token 数（`>0`，2 的幂） |
 | `num_requests` | int | batch 行数（`>0`，须与表 dim0 一致） |
 | `rmt_mc_list` | `[n_cores]` int64 | 每核通信通道句柄；并行核数由此推导（= 建链 `n_cores`） |
 | `rmt_mc_index` | `[P_src]` int64 | 源物理块 → 远端段号 |
-| `rmt_kv_addr` / `rmt_rope_addr` | `[P_src]` int64 | 源物理块 → 远端区基址（device VA） |
+| `rmt_kv_addr` | `[P_src]` int64 | 源物理块 → 远端记录区基址（device VA，rope 融入） |
 
 通道句柄表与远端地址表由远端内存会话下发（构造方式见仓库 README）。
 
@@ -66,7 +66,7 @@ npu_dsa_gather_rmt_result(handle)  # 纯读校验：完成位 + 错误码，异�
 ## 3. 寻址模型
 
 记 `pair = r * query_count + q`（batch 行 `r`，槽位 `q`），
-`kvRecBytes = kv_dim * kvElemSize`（rope 同构）：
+`kvRecBytes = kv_dim * kvElemSize`（整条融合记录）：
 
 ```
 poolEntry = request_pool_indices[r]
@@ -75,14 +75,14 @@ slot      = resident_slots[pair]
 
 # 源（两跳）：batch 行 → 稳定池行 → 源物理块
 srcBlk    = host_block_table[poolEntry][token / block_size]
-srcKvAddr = rmt_kv_addr[srcBlk] + (token % block_size) * kvRecBytes
+srcAddr   = rmt_kv_addr[srcBlk] + (token % block_size) * kvRecBytes
 
 # 目标（一跳）：batch 行 → 目标物理块
 dstBlk    = resident_block_table[r][slot / block_size]
-dstKvAddr = resident_kv_cache 基址 + (dstBlk * block_size + slot % block_size) * kvRecBytes
+dstAddr   = resident_kv 基址 + (dstBlk * block_size + slot % block_size) * kvRecBytes
 ```
 
-内核按 pair 逐条发起 `kv` + `rope` 两条单边读（rope 区记录数为 0 时只搬 kv）。
+内核按 pair 逐条发起单边读（单记录单 WQE，`kvRecBytes` 整条搬运）。
 
 ### 合法性与搬运开关
 
@@ -97,14 +97,10 @@ dstKvAddr = resident_kv_cache 基址 + (dstBlk * block_size + slot % block_size)
 
 ## 4. 数据类型与对齐约束
 
-| kv / rope dtype 组合 | kvElemSize / ropeElemSize |
-| --- | --- |
-| fp16 / fp16 | 2 / 2 |
-| bf16 / bf16 | 2 / 2 |
-| int8 / bf16 | 1 / 2 |
-
-- 单条记录字节数须 32B 对齐：`kv_dim * kvElemSize % 32 == 0`（rope 同构），
-  否则提交层直接拒绝（URMA WQE 对齐要求）；
+- 记录单 dtype（整条 kv‖rope 记录同 dtype）：fp16 / bf16 / int8；
+- 单条记录字节数须 32B 对齐：`kv_dim * kvElemSize % 32 == 0`，否则提交层直接拒绝
+  （URMA WQE 对齐要求）；
+- `block_size` 须为 2 的幂（内核移位寻址）；
 - 全部表张量 int32、地址/通道表 int64，均须连续（contiguous）；
 - 所有张量同一 device；并行核数由 `rmt_mc_list` 长度决定（= 建链 `n_cores`，
   通道句柄逐核各一）。
@@ -128,8 +124,7 @@ dstKvAddr = resident_kv_cache 基址 + (dstBlk * block_size + slot % block_size)
 
 | 错误码段 | 含义 | 编码 |
 | --- | --- | --- |
-| `0x2xx` | KV 记录 WQE 追加失败 | 低 8 位 pair 低位，`[16:24]` 通信库返回码 |
-| `0x3xx` | RoPE 记录 WQE 追加失败 | 同上 |
+| `0x2xx` | 记录 WQE 追加失败 | 低 8 位 pair 低位，`[16:24]` 通信库返回码 |
 | `0x4xx` | batch_commit 失败 | `[16:24]` 通信库返回码 |
 | `0x5xx` | drain 失败 | 同上 |
 
@@ -143,22 +138,16 @@ from dsa_rmt import npu_dsa_gather_rmt_submit, npu_dsa_gather_rmt_result
 
 # 页表/记录面由调用方构造；通道/地址表来自远端内存会话（见 README）
 h = npu_dsa_gather_rmt_submit(
-    resident_kv, resident_rope, res_blk_table, host_blk_table,
+    resident_kv, res_blk_table, host_blk_table,
     pool_indices, topk, slots, mask, 128, num_requests,
-    rmt_mc_list, rmt_mc_index, rmt_kv_addr, rmt_rope_addr)
+    rmt_mc_list, rmt_mc_index, rmt_kv_addr)
 torch.npu.synchronize()
 npu_dsa_gather_rmt_result(h)
 ```
 
 配套写入（池导出/换出）：[dsa_scatter_rmt](dsa_scatter_rmt.md)。
 
-
 ## 8. 性能实测
 
-环境：Ascend950PR 双 NPU（client 设备 1 ← server 设备 2，单边读拓扑）、
-CANN 9.3.0-beta.1。工况：bs=16、query_count=4096、key_len=16384、
-misses_per_req=2048（32768 条 miss 记录，kv/rope 记录均 1024B，
-单次 launch 65536 条 1KB 读 WQE、67.1MB），eager/graph 各 10 轮中位。
-
-| 性能优化结果基线 | 6.96 GB/s | 42.95 GB/s（graph 47.58） | 0.147 μs |
-
+跨机 IO 矩阵（介质 × block-dim × 单记录字节）与单核参考点见
+[dsa_gather_rmt_io_bench.md](dsa_gather_rmt_io_bench.md)。

@@ -34,7 +34,7 @@ def io_label(io):
     return "%dKB" % (io // 1024) if io % 1024 == 0 else "%dB" % io
 
 
-def run_point(kind, io, bd, server, device, mode, repeat, total_bytes, eid_layer):
+def run_point(kind, io, bd, server, device, mode, repeat, total_bytes):
     """单点子进程：成功返回 [{kind,io,bd,mode,median_us,bw,records,moved_mb}, ...]。"""
     kv_dim = rope_dim = io // 4
     qc = max(128, total_bytes // (io * BS) // 128 * 128)
@@ -42,10 +42,9 @@ def run_point(kind, io, bd, server, device, mode, repeat, total_bytes, eid_layer
            "--device", str(device), "--bs", str(BS), "--query-count", str(qc),
            "--key-len", str(qc), "--misses-per-req", str(qc),
            "--kv-dim", str(kv_dim), "--rope-dim", str(rope_dim),
-           "--block-dim", str(bd), "--mode", mode, "--repeat", str(repeat),
-           "--eid-layer", str(eid_layer)]
-    print("[bench] run: mem=%s io=%s bd=%d qc=%d kv_dim=%d rope_dim=%d records=%d eid_layer=%d" % (
-        kind, io_label(io), bd, qc, kv_dim, rope_dim, BS * qc, eid_layer))
+            "--block-dim", str(bd), "--mode", mode, "--repeat", str(repeat)]
+    print("[bench] run: mem=%s io=%s bd=%d qc=%d kv_dim=%d rope_dim=%d records=%d" % (
+        kind, io_label(io), bd, qc, kv_dim, rope_dim, BS * qc))
     sys.stdout.flush()
     proc = subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
@@ -75,8 +74,6 @@ def main():
     ap.add_argument("--total-mb", type=int, default=128, help="每 launch 总搬运量（MB，各 io 恒定）")
     ap.add_argument("--mode", type=str, default="eager", choices=["eager", "graph", "both"])
     ap.add_argument("--repeat", type=int, default=10)
-    ap.add_argument("--eid-layer", type=int, default=0, choices=[0, 1, 2],
-                    help="EID 选层（透传子进程；0=直连 1=CLOS plane1 2=CLOS plane2，须与 server 一致）")
     args = ap.parse_args()
 
     kinds = [k.strip() for k in args.kinds.split(",") if k.strip()]
@@ -98,7 +95,7 @@ def main():
         for io in ios:
             for bd in bds:
                 rows = run_point(kind, io, bd, args.server, args.device, args.mode,
-                                 args.repeat, total_bytes, args.eid_layer)
+                                 args.repeat, total_bytes)
                 if rows:
                     all_rows.extend(rows)
 

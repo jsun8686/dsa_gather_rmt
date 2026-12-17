@@ -1,2 +1,7 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# DSA remote-memory operators is licensed under Mulan PSL v2.
+# asccomm 头树落位（CANN 标准布局，对齐 asc-comm scripts/package/build_package.sh）：
+#   include 树 → $ASCEND_HOME_PATH/asc/include/comm_api/aicore/asccomm
+#   impl 树   → $ASCEND_HOME_PATH/asc/impl/comm_api/aicore/asccomm
 mv asccomm_include  $ASCEND_HOME_PATH/asc/include/comm_api/aicore/asccomm
 mv asccomm_src      $ASCEND_HOME_PATH/asc/impl/comm_api/aicore/asccomm

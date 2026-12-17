@@ -8,9 +8,8 @@
  *
  * 用法：
  *   dsa_pool_server --device <id> --seg-mb <size> [--mem-kind hbm|host] [--numa-node <id>]
- *                   [--ctrl-port 27000] [--port-base 60001] [--tag dsa_rmt] [--eid-layer 0|1|2]
+ *                   [--ctrl-port 27000] [--port-base 60001] [--tag dsa_rmt]
  *                   [--acl-lib ...] [--hcomm-lib ...] [--rootinfo /etc/hccl_rootinfo.json]
- *   --eid-layer：EID 选层（0=直连 1=CLOS plane1 双口 2=CLOS plane2 六口，须与 client 一致）
  */
 
 #include <arpa/inet.h>
@@ -39,9 +38,8 @@ void OnSignal(int)
 void Usage(const char *prog)
 {
     printf("Usage: %s --device <id> --seg-mb <size> [--mem-kind hbm|host] [--numa-node <id>]\n"
-           "         [--ctrl-port 27000] [--port-base 60001] [--tag dsa_rmt] [--eid-layer 0|1|2]\n"
-           "         [--acl-lib libascendcl.so] [--hcomm-lib libhcomm.so] [--rootinfo /etc/hccl_rootinfo.json]\n"
-           "       --eid-layer: EID 选层（0=直连 1=CLOS plane1 双口 2=CLOS plane2 六口，须与 client 一致）\n",
+           "         [--ctrl-port 27000] [--port-base 60001] [--tag dsa_rmt]\n"
+           "         [--acl-lib libascendcl.so] [--hcomm-lib libhcomm.so] [--rootinfo /etc/hccl_rootinfo.json]\n",
            prog);
 }
 
@@ -59,7 +57,6 @@ int main(int argc, char **argv)
     std::string rootinfo = "/etc/hccl_rootinfo.json";
     std::string memKind = "hbm";
     int numaNode = -1;
-    int eidLayer = 0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string k = argv[i];
@@ -84,19 +81,12 @@ int main(int argc, char **argv)
             memKind = next();
         } else if (k == "--numa-node") {
             numaNode = atoi(next().c_str());
-        } else if (k == "--eid-layer") {
-            eidLayer = atoi(next().c_str());
         } else {
             Usage(argv[0]);
             return 1;
         }
     }
     if (device < 0 || segMb <= 0 || ctrlPort <= 0 || portBase <= 0) {
-        Usage(argv[0]);
-        return 1;
-    }
-    if (eidLayer < 0 || eidLayer > 2) {
-        printf("[server][ERROR] --eid-layer must be in [0,2]\n");
         Usage(argv[0]);
         return 1;
     }
@@ -125,8 +115,7 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);  // 客户端异常退出时 recv 返回 0/−1 而非收 SIGPIPE
 
     dsa_rmt::RmtServerLink link;
-    if (link.Init(hcommLib, aclLib, device, rootinfo, static_cast<uint16_t>(portBase), tag,
-                  static_cast<uint32_t>(eidLayer)) != 0) {
+    if (link.Init(hcommLib, aclLib, device, rootinfo, static_cast<uint16_t>(portBase), tag) != 0) {
         return 1;
     }
     if (link.AllocSeg(static_cast<uint64_t>(segMb) * 1024 * 1024, segKind, numaNode) != 0) {

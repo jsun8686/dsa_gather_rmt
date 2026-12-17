@@ -85,8 +85,7 @@ bool SendAll(int fd, const void *buf, size_t len)
 }  // namespace
 
 int RmtServerLink::Init(const std::string &hcommLib, const std::string &aclLib, int32_t deviceId,
-                        const std::string &rootinfoPath, uint16_t portBase, const std::string &tag,
-                        uint32_t eidLayer)
+                        const std::string &rootinfoPath, uint16_t portBase, const std::string &tag)
 {
     portBase_ = portBase;
     tag_ = tag;
@@ -144,12 +143,12 @@ int RmtServerLink::Init(const std::string &hcommLib, const std::string &aclLib, 
         return -1;
     }
     std::array<uint8_t, DSA_RMT_EID_LEN> eid{};
-    if (DsaRmtResolveEid(rootinfoPath, static_cast<uint32_t>(phyId), eid, eidLayer) != 0) {
+    if (DsaRmtResolveEid(rootinfoPath, static_cast<uint32_t>(phyId), eid) != 0) {
         printf("[server][ERROR] EID resolve failed, phyId=%d rootinfo=%s\n", phyId, rootinfoPath.c_str());
         return -1;
     }
-    printf("[server] EID resolved, deviceId=%d phyId=%d eid=%s (layer=%u)\n", deviceId, phyId,
-           DsaRmtEidToString(eid).c_str(), eidLayer);
+    printf("[server] EID resolved, deviceId=%d phyId=%d eid=%s\n", deviceId, phyId,
+           DsaRmtEidToString(eid).c_str());
 
     // desc 构建（DEVICE + EID + 拓扑四元组；缺拓扑字段时握手无法推进，容忍降级为 0）
     if (EndpointDescInit(&localDesc_, 1) != 0) {
