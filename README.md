@@ -23,8 +23,6 @@ server/    dsa_pool_server：极简远端内存 peer（HBM 段 + 建链，无池
 ext/       dsa_rmt_ext._dsa_rmt：client 建链 + 算子 pybind 绑定（单模块）
 python/    dsa_rmt 包：torch 两件套原语（ops.py）+ RmtPool 会话门面（pool.py）
 tests/     test_dsa_rmt.py：round-trip 一致性 + eager/graph 性能 + 多核矩阵
-           bench_io.py：IO 矩阵基准（介质 × block-dim × 单记录字节 → IOPS/带宽）
-docs/      算子文档 + IO 性能报告
 ```
 
 ## Python 接口

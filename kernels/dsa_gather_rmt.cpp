@@ -1,53 +1,18 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
  * DSA remote-memory operators is licensed under Mulan PSL v2.
- * dsa_gather_rmt：批量回源读。按 miss_mask 逐记录从远端内存池读取 per-token
- * 记录（kv‖rope 拼接单条），直写本端 resident 物理块池（URMA GM 直写，无 UB
- * staging、无 host 中转）。
- *
- * 寻址：源 = pool_entry 两跳（batch 行 → 稳定池行 → 源物理块），目标 = slot 一跳
- * （batch 行 → 目标物理块）。合法性三层校验（索引非负 / 逻辑块不越表宽 / 物理块
- * 不越池）加 miss_mask 唯一闸门，全部在 AIV 上完成：非法或未 miss 的 pair 零搬运、
- * 不报错。
- * 解析流水线（UB 路径；表尺寸超预算时回退 GM 直读路径）：
- *   1. 表常驻 UB，pair 流按 chunk 双缓冲预取（RmtUbInit / RmtPrefetchChunk）；
- *   2. chunk 向量预扫分级：mask 压缩成位图，GatherMask 保序紧凑 {下标, topk,
- *      slots}——全命中 chunk 直通（免逐 pair mask 读），部分命中只迭代命中项，
- *      非命中 pair 的标量开销向量化摊零（RmtCompactChunk）；
- *   3. 块级解析微缓存：(reqId,srcLogical)→{源块基址,段号}、请求级 poolEntry、
- *      (reqId,dstLogical)→dstBlk，键命中免表读链，请求切换键失效（RmtResolveCache）；
- *   4. 4 路批量展开：同序先解析后投递，跨 pair 的 UB 读延迟与解析/投递时序互叠，
- *      解析调用序与逐对处理一致，投递错误出循环统一回写（RmtResolveHit / 主循环）。
- * 热路径几何：miss 闸门前置（非命中 pair 一次读即出局、零除法）；reqId 命中路径
- * 单次软除；blockSize 移位几何（2 的幂，host 层校验保证）。
- * 搬运：asc::asccomm<UB_CTP> 批量 read_nbi（单记录单 SGE WQE = 1 WQEBB，批量缓冲满
- * 32 条 batch_commit，在途达 512 条界护 Drain，收尾一次 Drain）。单记录单流提交，
- * CQE 顺序自洽。
- * 多核：pair（req_id × query_id）按核均分（尾核 +1），核间零依赖；每核一条
- * multi_channel_handle（独立 Jetty/SQ，核间提交物理隔离），核内按源物理块所在段
- * get_handle_ref(channelIdx) 路由。表入参可靠性（rmtMultiChannels 长度 = blockDim、
- * rmtChannelIdx ∈ [0, 段数)）由 host 层校验保证；越界由 impl get_handle_ref 的
- * channel_idx >= channel_num 硬检查兜底。
- * 错误码：0x2xx=kv 追加（[16:24]=通信库返回码）、0x4xx=batch_commit、
- *        0x5xx=drain（[16:24]=通信库返回码）。状态页协议见 common/dsa_rmt_types.h。
  */
 
 #include "kernel_common.h"
 
 namespace {
 
-constexpr uint32_t DSA_RMT_BATCH_BUF_SIZE = 2048; // WQE 准备缓冲（字节），须小于 SQ 容量（impl 默认
-                                                  // jetty sqDepth=8192，WQEBB 口径更宽）；32B 对齐
-constexpr uint32_t DSA_RMT_BATCH_WQEBB_LIMIT = DSA_RMT_BATCH_BUF_SIZE / 64; // 单批提交 WQEBB 上限；
-                                                  // 单 SGE 批量 WQE 恰 1 WQEBB，追加计数达限即 commit
-constexpr uint32_t DSA_RMT_BATCH_DRAIN_LIMIT = 512; // 已提交未 Drain 的在途 WQEBB 阈值（触发即
-                                                  // Drain，在途上限 512+32）。impl 契约"多批 commit
-                                                  // 后一次 Drain 由调用方保证 SQ/CQ 不溢出"——
-                                                  // BatchCommit 只查单批 < sqDepth 不查累积在途；
-                                                  // 界住单核极端集中分布，正常分档永不触发
+constexpr uint32_t DSA_RMT_BATCH_BUF_SIZE = 2048;
+constexpr uint32_t DSA_RMT_BATCH_WQEBB_LIMIT = DSA_RMT_BATCH_BUF_SIZE / 64;
+constexpr uint32_t DSA_RMT_BATCH_DRAIN_LIMIT = 512;
 
-constexpr uint32_t DSA_RMT_CHUNK_PAIRS = 1024;         // 大表分块粒度（pair 数）
-constexpr uint32_t DSA_RMT_UB_TABLE_BUDGET = 192 * 1024; // 表缓存 UB 预算（字节）
+constexpr uint32_t DSA_RMT_CHUNK_PAIRS = 1024;
+constexpr uint32_t DSA_RMT_UB_TABLE_BUDGET = 192 * 1024;
 
 constexpr asc::wqe_entry DSA_RMT_WQE_NO_CQE = {
     .odr = 5,
@@ -64,11 +29,10 @@ constexpr asc::wqe_entry DSA_RMT_WQE_CQE = {
     .inline_en = 0,
 };
 
-// pair 解析结果：校验通过且 miss 时填充，调用方据此追加批量读
 struct RmtPairInfo {
-    int64_t channelIdx;    // 源块所在段号（rmtChannelIdx[srcBlk]，get_handle_ref 的 channel_idx）
-    uint64_t dstKvOff;     // resident KV 池内目标偏移（字节，记录 = kv‖rope 拼接）
-    GM_ADDR srcKv;         // 远端 kv 区源地址（rope 融入）
+    int64_t channelIdx;
+    uint64_t dstKvOff;
+    GM_ADDR srcKv;
 };
 
 static inline __aicore__ uint64_t RmtRoundUp(uint64_t n, uint64_t unit)
@@ -98,33 +62,26 @@ struct RmtUbCache {
     LocalTensor<int64_t> kvAddr;
     RmtChunkBuf a;
     RmtChunkBuf b;
-    // chunk 预扫工作区（VECCALC：向量写、标量读，V_S 同步交接）
-    TBuf<TPosition::VECCALC> bArange;     // 常量下标 0..chunkElems-1（init 一次，GatherMask 源）
-    TBuf<TPosition::VECCALC> bCmp;        // mask 压缩位图（每 lane 1bit）
-    TBuf<TPosition::VECCALC> bIdx;        // 紧凑原始下标（GatherMask 保序）
-    TBuf<TPosition::VECCALC> bCTopk;      // 紧凑 topk
-    TBuf<TPosition::VECCALC> bCSlots;     // 紧凑 slots
+    TBuf<TPosition::VECCALC> bArange;
+    TBuf<TPosition::VECCALC> bCmp;
+    TBuf<TPosition::VECCALC> bIdx;
+    TBuf<TPosition::VECCALC> bCTopk;
+    TBuf<TPosition::VECCALC> bCSlots;
     LocalTensor<int32_t> arange;
     LocalTensor<uint8_t> cmpMask;
-    LocalTensor<int32_t> compactIdx;
-    LocalTensor<int32_t> compactTopk;
-    LocalTensor<int32_t> compactSlots;
+    LocalTensor<int32_t> hitIdx;
+    LocalTensor<int32_t> hitTopk;
+    LocalTensor<int32_t> hitSlots;
 };
 
-// 块级解析微缓存（寄存器级）：源侧 (reqId,srcLogical)→{源块基址,段号}、请求级
-// poolEntry、目标侧 (reqId,dstLogical)→dstBlk。键命中时免 poolIdx→hostTbl→chIdx/
-// kvAddr/resTbl 表读链，键失配才走三级校验并回填；请求切换时三键连同 poolEntry
-// 同失，杜绝跨请求脏命中。语义透明：缓存值均为回填时已通过校验的表事实（表
-// kernel 期间只读），校验失败的 pair 不回填。键哨兵 0xFFFFFFFF/-1 不可达——UB
-// 路径表缓存受 192KB 预算约束，numRequests 与两表宽均 ≤ 48K。
-struct RmtResolveCache {
-    uint32_t reqId = 0xFFFFFFFFU;       // 共享请求键
-    int32_t poolEntry = -1;             // 池行（reqId 键匹配时有效，-1=未填）
-    uint32_t srcLogical = 0xFFFFFFFFU;  // 源逻辑块键
-    int64_t srcKvBase = 0;              // kvAddr[srcBlk]：源物理块基址
-    int64_t chIdx = -1;                 // chIdx[srcBlk]：源块所在段号
-    uint32_t dstLogical = 0xFFFFFFFFU;  // 目标逻辑块键
-    int32_t dstBlk = -1;                // resTbl 行内目标物理块号
+struct RmtPairCache {
+    uint32_t reqId = 0xFFFFFFFFU;
+    int32_t poolEntry = -1;
+    uint32_t srcLogical = 0xFFFFFFFFU;
+    int64_t srcKvBase = 0;
+    int64_t chIdx = -1;
+    uint32_t dstLogical = 0xFFFFFFFFU;
+    int32_t dstBlk = -1;
 };
 
 static inline __aicore__ void RmtCopyTensor(LocalTensor<int32_t> &dst, uint64_t srcAddr, uint32_t elems)
@@ -156,9 +113,9 @@ static inline __aicore__ bool RmtUbInit(TPipe &pipe, RmtUbCache &c, const DsaGat
     const uint64_t hostElems = RmtRoundUp(static_cast<uint64_t>(args->hostPoolCapacity) * args->hostTableWidth, 8);
     const uint64_t blkElems = RmtRoundUp(args->hostBlkNum, 4);
     const uint64_t chunkElems = RmtRoundUp(DSA_RMT_CHUNK_PAIRS, 8);
-    const uint64_t cmpBytes = RmtRoundUp(chunkElems / 8, 32);  // 位图 + 对齐余量
+    const uint64_t cmpBytes = RmtRoundUp(chunkElems / 8, 32);
     const uint64_t total = (poolElems + resElems + hostElems) * 4 + blkElems * 8 * 2 + chunkElems * 4 * 3 * 2 +
-                           chunkElems * 4 * 4 + cmpBytes;  // 预扫工作区（arange + 三紧凑流 + 位图）
+                           chunkElems * 4 * 4 + cmpBytes;
     if (poolElems == 0 || resElems == 0 || hostElems == 0 || blkElems == 0 || total > DSA_RMT_UB_TABLE_BUDGET) {
         return false;
     }
@@ -191,20 +148,20 @@ static inline __aicore__ bool RmtUbInit(TPipe &pipe, RmtUbCache &c, const DsaGat
     c.b.mask = c.b.bMask.Get<int32_t>();
     c.arange = c.bArange.Get<int32_t>();
     c.cmpMask = c.bCmp.Get<uint8_t>();
-    c.compactIdx = c.bIdx.Get<int32_t>();
-    c.compactTopk = c.bCTopk.Get<int32_t>();
-    c.compactSlots = c.bCSlots.Get<int32_t>();
+    c.hitIdx = c.bIdx.Get<int32_t>();
+    c.hitTopk = c.bCTopk.Get<int32_t>();
+    c.hitSlots = c.bCSlots.Get<int32_t>();
     RmtCopyTensor(c.poolIdx, args->requestPoolIndices, static_cast<uint32_t>(poolElems));
     RmtCopyTensor(c.resTbl, args->residentBlockTable, static_cast<uint32_t>(resElems));
     RmtCopyTensor(c.hostTbl, args->hostBlockTable, static_cast<uint32_t>(hostElems));
     RmtCopyTensor(c.chIdx, args->rmtChannelIdx, static_cast<uint32_t>(blkElems));
     RmtCopyTensor(c.kvAddr, args->rmtKvAddr, static_cast<uint32_t>(blkElems));
-    for (uint32_t k = 0; k < chunkElems; k++) {  // 常量下标源（一次构建）
+    for (uint32_t k = 0; k < chunkElems; k++) {
         c.arange.SetValue(k, static_cast<int32_t>(k));
     }
     SetFlag<HardEvent::MTE2_V>(0);
     WaitFlag<HardEvent::MTE2_V>(0);
-    SetFlag<HardEvent::S_V>(0);  // 标量写 arange → 向量读可见
+    SetFlag<HardEvent::S_V>(0);
     WaitFlag<HardEvent::S_V>(0);
     return true;
 }
@@ -217,35 +174,24 @@ static __aicore__ inline void RmtPrefetchChunk(const DsaGatherRmtArgs *args, Rmt
     RmtCopyTensor(cb.mask, args->missMask + start * 4, elems);
 }
 
-// chunk 向量预扫：mask 比较成压缩位图，GatherMask 保序紧凑原始下标并回带计数；
-// 部分命中再紧凑 topk/slots（全命中 chunk 走直通路径，不填）。返回 chunk 内命中
-// 数。约束：Compares 长度按 64 对齐（[elems,alignLen) 尾部为 UB 残值，位图可能
-// 非零，GatherMask len=elems 不取）；GatherMask pattern 视图宽须等于 data 元素宽
-// （int32 data 配 uint32 pattern）；位图/紧凑流为 VECCALC 向量写，V_S 同步后标量
-// 读（事件 2，MTE2_V 0/1 归分块双缓冲）；elems 须与本 chunk 预取长度一致
-// （RoundUp(ce-cs,8)）。
-static inline __aicore__ uint64_t RmtCompactChunk(RmtUbCache &c, RmtChunkBuf &cb, uint32_t elems)
+static inline __aicore__ uint64_t RmtChunkPrep(RmtUbCache &c, RmtChunkBuf &cb, uint32_t elems)
 {
     const uint32_t alignLen = static_cast<uint32_t>(RmtRoundUp(elems, 64));
     Compares<int32_t, uint8_t>(c.cmpMask, cb.mask, 0, AscendC::CMPMODE::NE, alignLen);
     PipeBarrier<PIPE_V>();
     uint64_t cnt = 0;
-    GatherMask(c.compactIdx, c.arange, c.cmpMask.ReinterpretCast<uint32_t>(), true, elems, {1, 1, 0, 0}, cnt);
+    GatherMask(c.hitIdx, c.arange, c.cmpMask.ReinterpretCast<uint32_t>(), true, elems, {1, 1, 0, 0}, cnt);
     if (cnt != elems) {
         uint64_t cnt2 = 0;
         uint64_t cnt3 = 0;
-        GatherMask(c.compactTopk, cb.topk, c.cmpMask.ReinterpretCast<uint32_t>(), true, elems, {1, 1, 0, 0}, cnt2);
-        GatherMask(c.compactSlots, cb.slots, c.cmpMask.ReinterpretCast<uint32_t>(), true, elems, {1, 1, 0, 0}, cnt3);
+        GatherMask(c.hitTopk, cb.topk, c.cmpMask.ReinterpretCast<uint32_t>(), true, elems, {1, 1, 0, 0}, cnt2);
+        GatherMask(c.hitSlots, cb.slots, c.cmpMask.ReinterpretCast<uint32_t>(), true, elems, {1, 1, 0, 0}, cnt3);
     }
     SetFlag<HardEvent::V_S>(2);
     WaitFlag<HardEvent::V_S>(2);
     return cnt;
 }
 
-// 三层校验 + miss 闸门（GM 直读回退路径，表超 UB 预算时启用）；返回 false 表示
-// 本 pair 不搬运。miss 闸门前置：非命中 pair 一次读即出局（零除法、零表访问）；
-// kvRecBytes/bs 几何外提传入（blockSize 为 2 的幂，host 层校验保证，div/mod 换
-// 移位/与）。
 static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint64_t pair,
                                              uint64_t kvRecBytes, uint32_t bsShift, uint32_t bsMask,
                                              RmtPairInfo &out)
@@ -259,7 +205,7 @@ static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint6
     __gm__ int64_t *chIdxTbl = reinterpret_cast<__gm__ int64_t *>(args->rmtChannelIdx);
     __gm__ int64_t *kvAddrTbl = reinterpret_cast<__gm__ int64_t *>(args->rmtKvAddr);
 
-    if (mask[pair] == 0) {  // miss 闸门前置：非命中 pair 零表访问、零除法
+    if (mask[pair] == 0) {
         return false;
     }
     const uint32_t reqId = static_cast<uint32_t>(pair / args->queryCount);
@@ -285,24 +231,21 @@ static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint6
         static_cast<uint32_t>(dstBlk) >= args->residentBlkNum) {
         return false;
     }
-    out.channelIdx = chIdxTbl[srcBlk];  // 值域由 host 校验保证（[0, 段数)），impl 兜底硬检查
+    out.channelIdx = chIdxTbl[srcBlk];
     out.dstKvOff = ((static_cast<uint64_t>(dstBlk) << bsShift) + dstOff) * kvRecBytes;
     out.srcKv = reinterpret_cast<GM_ADDR>(kvAddrTbl[srcBlk] + static_cast<int64_t>(srcOff) * kvRecBytes);
     return true;
 }
 
-// 命中项解析（UB 路径共享体）：miss 闸门在入口侧完成——直通分支由向量计数证
-// 明全命中、紧凑分支由位图选出恒命中，体内无 mask 读；token/slot 非负校验、
-// 三级校验与块级微缓存见函数体。
 static inline __aicore__ bool RmtResolveHit(const DsaGatherRmtArgs *args, uint64_t pair, int32_t token,
                                             int32_t slot, RmtUbCache &c, uint64_t kvRecBytes, uint32_t bsShift,
-                                            uint32_t bsMask, RmtResolveCache &rc, RmtPairInfo &out)
+                                            uint32_t bsMask, RmtPairCache &rc, RmtPairInfo &out)
 {
     if (token < 0 || slot < 0) {
         return false;
     }
-    const uint32_t reqId = static_cast<uint32_t>(pair / args->queryCount);  // 仅命中 pair 付一次软除
-    if (reqId != rc.reqId) {  // 请求切换：三键连同 poolEntry 同失（防跨请求脏命中）
+    const uint32_t reqId = static_cast<uint32_t>(pair / args->queryCount);
+    if (reqId != rc.reqId) {
         rc.reqId = reqId;
         rc.poolEntry = -1;
         rc.srcLogical = 0xFFFFFFFFU;
@@ -313,7 +256,7 @@ static inline __aicore__ bool RmtResolveHit(const DsaGatherRmtArgs *args, uint64
     const uint32_t dstLogical = static_cast<uint32_t>(slot) >> bsShift;
     const uint32_t dstOff = static_cast<uint32_t>(slot) & bsMask;
 
-    int32_t poolEntry = rc.poolEntry;  // 请求级池行：同请求只读一次 poolIdx
+    int32_t poolEntry = rc.poolEntry;
     if (poolEntry < 0) {
         poolEntry = c.poolIdx(static_cast<int32_t>(reqId));
         if (poolEntry < 0 || static_cast<uint32_t>(poolEntry) >= args->hostPoolCapacity) {
@@ -323,7 +266,7 @@ static inline __aicore__ bool RmtResolveHit(const DsaGatherRmtArgs *args, uint64
     }
     int64_t srcKvBase;
     int64_t chIdx;
-    if (srcLogical == rc.srcLogical) {  // 源块命中：hostTbl/chIdx/kvAddr 三读全免
+    if (srcLogical == rc.srcLogical) {
         srcKvBase = rc.srcKvBase;
         chIdx = rc.chIdx;
     } else {
@@ -342,7 +285,7 @@ static inline __aicore__ bool RmtResolveHit(const DsaGatherRmtArgs *args, uint64
         rc.chIdx = chIdx;
     }
     int32_t dstBlk;
-    if (dstLogical == rc.dstLogical) {  // 目标块命中：resTbl 读免除
+    if (dstLogical == rc.dstLogical) {
         dstBlk = rc.dstBlk;
     } else {
         if (dstLogical >= args->residentTableWidth) {
@@ -356,14 +299,12 @@ static inline __aicore__ bool RmtResolveHit(const DsaGatherRmtArgs *args, uint64
         rc.dstLogical = dstLogical;
         rc.dstBlk = dstBlk;
     }
-    out.channelIdx = chIdx;  // 值域由 host 校验保证（[0, 段数)），impl 兜底硬检查
+    out.channelIdx = chIdx;
     out.dstKvOff = ((static_cast<uint64_t>(dstBlk) << bsShift) + dstOff) * kvRecBytes;
     out.srcKv = reinterpret_cast<GM_ADDR>(srcKvBase + static_cast<int64_t>(srcOff) * kvRecBytes);
     return true;
 }
 
-// 追加闸门：每 WQEBB 计 1（每条 read_nbi 追加后调用），达 32 提交、在途达 512 Drain。
-// 返回 0 成功；非 0 为通信库返回码，stage=1 提交失败 / 2 Drain 失败（调用方据此分段编码错误码）。
 template <typename BH>
 static __aicore__ inline int32_t RmtAppendGate(asc::asccomm<asc::COMM_PROTOCOL_UB_CTP> &ac, BH &bh,
                                                uint32_t &pending, uint32_t &committed, int32_t &stage)
@@ -379,7 +320,7 @@ static __aicore__ inline int32_t RmtAppendGate(asc::asccomm<asc::COMM_PROTOCOL_U
     }
     pending = 0;
     committed += DSA_RMT_BATCH_WQEBB_LIMIT;
-    if (committed >= DSA_RMT_BATCH_DRAIN_LIMIT) {  // 在途界护（此时 preSqCnt==0，满足 Drain 前置）
+    if (committed >= DSA_RMT_BATCH_DRAIN_LIMIT) {
         ret = ac.drain(bh);
         if (ret != asc::HCOMM_SUCCESS) {
             stage = 2;
@@ -419,12 +360,8 @@ static __aicore__ inline uint64_t RmtPostPair(asc::asccomm<asc::COMM_PROTOCOL_UB
     return 0;
 }
 
-}  // namespace
+}
 
-// fatbin 纯设备编译（ascendc_fatbin_library）无 auto-gen 包装：host 层将参数结构体按字节
-// memcpy 进参数块后 aclrtLaunchKernelWithHostArgs 下发，内核实参即参数块本身（不是指向
-// 参数块的 GM 指针）。故入口签名与 DsaGatherRmtArgs 字段顺序/类型严格一致（尾置 reserved
-// 不参与签名），体内重组为结构体后使用。
 extern "C" __global__ __aicore__ void dsa_gather_rmt(
     uint64_t residentKv, uint64_t residentBlockTable, uint64_t hostBlockTable,
     uint64_t requestPoolIndices, uint64_t topkTokenPositions, uint64_t residentSlots, uint64_t missMask,
@@ -459,7 +396,7 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
 
     const uint32_t coreId = GetBlockIdx();
     DsaRmtStatusWriter w;
-    DsaRmtStatusInit(w, args->status + static_cast<uint64_t>(coreId) * 64);  // 每核独立槽
+    DsaRmtStatusInit(w, args->status + static_cast<uint64_t>(coreId) * 64);
 
     const uint64_t pairCount = static_cast<uint64_t>(args->numRequests) * args->queryCount;
     const uint32_t coreCount = GetBlockNum();
@@ -473,33 +410,30 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
     __gm__ uint64_t *mcTbl = reinterpret_cast<__gm__ uint64_t *>(args->rmtMultiChannels);
 
     const uint64_t kvRecBytes = static_cast<uint64_t>(args->kvDim) * args->kvElemSize;
-    // bs 移位几何（host 保证 2 的幂）：热路径 div/mod 全部替换为移位/与
     uint32_t bsShift = 0;
     while ((1ULL << bsShift) < static_cast<uint64_t>(args->blockSize)) {
         ++bsShift;
     }
     const uint32_t bsMask = args->blockSize - 1U;
 
-    if (pairBegin >= pairEnd) {  // 无任务：不触碰句柄直接成功收尾（空批 make_batch_handle 无意义）
+    if (pairBegin >= pairEnd) {
         DsaRmtStatusSet(w, 1, 0);
         DsaRmtStatusFinish(w, 0);
         DsaRmtKernelEpilogue();
         return;
     }
 
-    // 每核一条 multi_channel_handle（独立 Jetty/SQ）；get_handle_ref 的 channel_idx =
-    // 源块所在段号。批量接口无需 asccomm_init。
     const asc::multi_channel_handle mc = static_cast<asc::multi_channel_handle>(mcTbl[coreId]);
     __ubuf__ uint8_t batchBuf[DSA_RMT_BATCH_BUF_SIZE];
     asc::asccomm<asc::COMM_PROTOCOL_UB_CTP> asccomm;
     auto bh = asccomm.make_batch_handle(mc, batchBuf, DSA_RMT_BATCH_BUF_SIZE);
-    uint32_t pending = 0;    // UB 准备缓冲内未提交的 WQEBB（每 read_nbi 追加 1 WQEBB）
-    uint32_t committed = 0;  // 已提交未 Drain 的在途 WQEBB（阈值触发即 Drain，防 SQ/CQ 溢出）
+    uint32_t pending = 0;
+    uint32_t committed = 0;
     uint64_t copied = 0;
 
     RmtUbCache cache;
     if (RmtUbInit(w.pipe, cache, args)) {
-        RmtResolveCache rc;  // 块级解析微缓存：跨 chunk 持久（表 UB 常驻只读，键按请求/逻辑块失效）
+        RmtPairCache rc;
         RmtChunkBuf *cur = &cache.a;
         RmtChunkBuf *nxt = &cache.b;
         uint32_t evtCur = 0;
@@ -521,13 +455,10 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
             }
             const uint64_t lo = (pairBegin > cs) ? pairBegin : cs;
             const uint64_t hi = (pairEnd < ce) ? pairEnd : ce;
-            // chunk 分级 + 4 路批量展开：同序先解析后投递（后继 pair 的 UB 读延迟
-            // 与前驱解析/投递时序互叠，解析调用序与逐对处理一致）；投递错误置
-            // ecErr 出循环统一回写，出错后无后续投递/提交。
-            const uint32_t elems = static_cast<uint32_t>(RmtRoundUp(ce - cs, 8));  // 与本 chunk 预取一致
-            const uint64_t cnt = RmtCompactChunk(cache, *cur, elems);
+            const uint32_t elems = static_cast<uint32_t>(RmtRoundUp(ce - cs, 8));
+            const uint64_t cnt = RmtChunkPrep(cache, *cur, elems);
             uint64_t ecErr = 0;
-            if (cnt == elems) {  // 直通：全命中（向量计数证明），免逐 pair mask 读
+            if (cnt == elems) {
                 uint64_t pair = lo;
                 while (ecErr == 0 && hi - pair >= 4) {
                     const int32_t i0 = static_cast<int32_t>(pair - cs);
@@ -574,7 +505,7 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
                     }
                     pair += 4;
                 }
-                while (ecErr == 0 && pair < hi) {  // 尾段（≤3 条）
+                while (ecErr == 0 && pair < hi) {
                     RmtPairInfo rp;
                     const int32_t i = static_cast<int32_t>(pair - cs);
                     if (RmtResolveHit(args, pair, cur->topk(i), cur->slots(i), cache, kvRecBytes, bsShift,
@@ -588,15 +519,15 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
                     }
                     ++pair;
                 }
-            } else {  // 紧凑：只迭代命中项；保序升序，越上界置 done（组间组内均不再处理）
+            } else {
                 bool done = false;
                 uint64_t k = 0;
                 while (!done && ecErr == 0 && k + 4 <= cnt) {
                     const int32_t kk = static_cast<int32_t>(k);
-                    const uint64_t pr0 = cs + static_cast<uint64_t>(cache.compactIdx(kk));
-                    const uint64_t pr1 = cs + static_cast<uint64_t>(cache.compactIdx(kk + 1));
-                    const uint64_t pr2 = cs + static_cast<uint64_t>(cache.compactIdx(kk + 2));
-                    const uint64_t pr3 = cs + static_cast<uint64_t>(cache.compactIdx(kk + 3));
+                    const uint64_t pr0 = cs + static_cast<uint64_t>(cache.hitIdx(kk));
+                    const uint64_t pr1 = cs + static_cast<uint64_t>(cache.hitIdx(kk + 1));
+                    const uint64_t pr2 = cs + static_cast<uint64_t>(cache.hitIdx(kk + 2));
+                    const uint64_t pr3 = cs + static_cast<uint64_t>(cache.hitIdx(kk + 3));
                     const bool act0 = (pr0 >= lo) && (pr0 < hi);
                     const bool act1 = (pr1 >= lo) && (pr1 < hi);
                     const bool act2 = (pr2 >= lo) && (pr2 < hi);
@@ -604,22 +535,22 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
                     RmtPairInfo rp0, rp1, rp2, rp3;
                     bool ok0 = false, ok1 = false, ok2 = false, ok3 = false;
                     if (act0) {
-                        ok0 = RmtResolveHit(args, pr0, cache.compactTopk(kk), cache.compactSlots(kk), cache,
+                        ok0 = RmtResolveHit(args, pr0, cache.hitTopk(kk), cache.hitSlots(kk), cache,
                                             kvRecBytes, bsShift, bsMask, rc, rp0);
                     }
                     if (act1) {
-                        ok1 = RmtResolveHit(args, pr1, cache.compactTopk(kk + 1), cache.compactSlots(kk + 1),
+                        ok1 = RmtResolveHit(args, pr1, cache.hitTopk(kk + 1), cache.hitSlots(kk + 1),
                                             cache, kvRecBytes, bsShift, bsMask, rc, rp1);
                     }
                     if (act2) {
-                        ok2 = RmtResolveHit(args, pr2, cache.compactTopk(kk + 2), cache.compactSlots(kk + 2),
+                        ok2 = RmtResolveHit(args, pr2, cache.hitTopk(kk + 2), cache.hitSlots(kk + 2),
                                             cache, kvRecBytes, bsShift, bsMask, rc, rp2);
                     }
                     if (act3) {
-                        ok3 = RmtResolveHit(args, pr3, cache.compactTopk(kk + 3), cache.compactSlots(kk + 3),
+                        ok3 = RmtResolveHit(args, pr3, cache.hitTopk(kk + 3), cache.hitSlots(kk + 3),
                                             cache, kvRecBytes, bsShift, bsMask, rc, rp3);
                     }
-                    if (pr3 >= hi) {  // 升序：pr3 ≥ hi ⇒ 本组尾部与后续组全部越界
+                    if (pr3 >= hi) {
                         done = true;
                     }
                     if (act0 && ok0) {
@@ -656,18 +587,18 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
                     }
                     k += 4;
                 }
-                while (!done && ecErr == 0 && k < cnt) {  // 尾段（≤3 条）
+                while (!done && ecErr == 0 && k < cnt) {
                     const int32_t kk = static_cast<int32_t>(k);
-                    const uint64_t pair = cs + static_cast<uint64_t>(cache.compactIdx(kk));
-                    if (pair < lo) {  // 核间下边界残段（8 对齐）
+                    const uint64_t pair = cs + static_cast<uint64_t>(cache.hitIdx(kk));
+                    if (pair < lo) {
                         ++k;
                         continue;
                     }
-                    if (pair >= hi) {  // 保序紧凑：越上界即终止
+                    if (pair >= hi) {
                         break;
                     }
                     RmtPairInfo rp;
-                    if (RmtResolveHit(args, pair, cache.compactTopk(kk), cache.compactSlots(kk), cache,
+                    if (RmtResolveHit(args, pair, cache.hitTopk(kk), cache.hitSlots(kk), cache,
                                       kvRecBytes, bsShift, bsMask, rc, rp)) {
                         const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp, pair + 1 == hi, pair,
                                                         kvRecBytes, pending, committed, copied);
@@ -679,7 +610,7 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
                     ++k;
                 }
             }
-            if (ecErr != 0) {  // 统一错误回写（出错后无后续投递/提交）
+            if (ecErr != 0) {
                 DsaRmtStatusFinish(w, ecErr);
                 DsaRmtKernelEpilogue();
                 return;
@@ -707,7 +638,7 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
             }
         }
     }
-    if (pending > 0) {  // 末批提交（Drain 要求 preSqCnt==0）
+    if (pending > 0) {
         int32_t ret = asccomm.batch_commit(bh);
         if (ret != asc::HCOMM_SUCCESS) {
             DsaRmtStatusFinish(w, 0x400 + (static_cast<uint64_t>(ret) & 0xFFFFFF));
@@ -715,8 +646,8 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
             return;
         }
     }
-    DsaRmtStatusSet(w, 1, copied);  // word1 = 本核搬运 record 数
-    int32_t ret = asccomm.drain(bh);  // 单 handle 单次收尾 Drain（单流提交，CQE 顺序自洽）
+    DsaRmtStatusSet(w, 1, copied);
+    int32_t ret = asccomm.drain(bh);
     if (ret != asc::HCOMM_SUCCESS) {
         DsaRmtStatusFinish(w, 0x500 + (static_cast<uint64_t>(ret) & 0xFFFFFF));
         DsaRmtKernelEpilogue();
