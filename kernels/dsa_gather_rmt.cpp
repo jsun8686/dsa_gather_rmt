@@ -220,18 +220,20 @@ static __aicore__ inline void RmtPrefetchChunk(const DsaGatherRmtArgs *args, Rmt
 // 紧凑流 VECCALC 向量写，V_S 同步后标量读（事件 2 专用于此，MTE2_V 0/1 归分块
 // 双缓冲）。API 形制对齐 bsa_select_block_mask 同族先例（Compares/GatherMask/
 // PipeBarrier/V_S）。elems 必须与本 chunk 预取长度一致（RoundUp(ce-cs,8)）。
+// pattern 视图宽须等于 data 元素宽（CANN 9.3 硬约束：int32 data 配 uint32 pattern，
+// 同一 packed 位图的更宽视图；fp16 data 才配 uint16——bsa 先例即此）。
 static inline __aicore__ uint64_t RmtCompactChunk(RmtUbCache &c, RmtChunkBuf &cb, uint32_t elems)
 {
     const uint32_t alignLen = static_cast<uint32_t>(RmtRoundUp(elems, 64));
     Compares<int32_t, uint8_t>(c.cmpMask, cb.mask, 0, AscendC::CMPMODE::NE, alignLen);
     PipeBarrier<PIPE_V>();
     uint64_t cnt = 0;
-    GatherMask(c.compactIdx, c.arange, c.cmpMask.ReinterpretCast<uint16_t>(), true, elems, {1, 1, 0, 0}, cnt);
+    GatherMask(c.compactIdx, c.arange, c.cmpMask.ReinterpretCast<uint32_t>(), true, elems, {1, 1, 0, 0}, cnt);
     if (cnt != elems) {
         uint64_t cnt2 = 0;
         uint64_t cnt3 = 0;
-        GatherMask(c.compactTopk, cb.topk, c.cmpMask.ReinterpretCast<uint16_t>(), true, elems, {1, 1, 0, 0}, cnt2);
-        GatherMask(c.compactSlots, cb.slots, c.cmpMask.ReinterpretCast<uint16_t>(), true, elems, {1, 1, 0, 0}, cnt3);
+        GatherMask(c.compactTopk, cb.topk, c.cmpMask.ReinterpretCast<uint32_t>(), true, elems, {1, 1, 0, 0}, cnt2);
+        GatherMask(c.compactSlots, cb.slots, c.cmpMask.ReinterpretCast<uint32_t>(), true, elems, {1, 1, 0, 0}, cnt3);
     }
     SetFlag<HardEvent::V_S>(2);
     WaitFlag<HardEvent::V_S>(2);
