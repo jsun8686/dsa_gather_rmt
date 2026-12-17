@@ -12,7 +12,9 @@
  * 路径单次软除（实测优于增量游标：游标寄存器代价 ~26ns/miss 高于软除 ~20ns，
  * 故不引入游标）；blockSize 移位几何（2 的幂，host 层校验保证）；块级解析微
  * 缓存（源 (reqId,srcLogical)→{基址,段号}、请求级 poolEntry、目标 dstLogical
- * →dstBlk，命中免五表串行读链，请求切换三键同失）。
+ * →dstBlk，命中免五表串行读链，请求切换三键同失）；chunk 稀疏分级（向量
+ * Compare+GatherMask 预扫计数并紧凑{下标,topk,slots}，全命中 chunk 直通免逐
+ * pair mask 读、部分命中只迭代命中项——零路径标量开销向量化摊零，仅 UB 路径）。
  * 搬运：asc::asccomm<UB_CTP> 批量 read_nbi（单记录单 SGE WQE = 1 WQEBB，批量缓冲满
  * 32 条 batch_commit，在途达 512 条界护 Drain，收尾一次 Drain）。单记录单流提交，
  * CQE 顺序自洽。
@@ -91,6 +93,17 @@ struct RmtUbCache {
     LocalTensor<int64_t> kvAddr;
     RmtChunkBuf a;
     RmtChunkBuf b;
+    // ③ 稀疏分级（VECCALC：向量写、标量读，V_S 同步交接）
+    TBuf<TPosition::VECCALC> bArange;     // 常量 0..chunkElems-1（init 一次，GatherMask 下标源）
+    TBuf<TPosition::VECCALC> bCmp;        // 压缩位图（每 lane 1bit，chunkElems/8 字节）
+    TBuf<TPosition::VECCALC> bIdx;        // 紧凑原始下标（GatherMask 保序）
+    TBuf<TPosition::VECCALC> bCTopk;      // 紧凑 topk
+    TBuf<TPosition::VECCALC> bCSlots;     // 紧凑 slots
+    LocalTensor<int32_t> arange;
+    LocalTensor<uint8_t> cmpMask;
+    LocalTensor<int32_t> compactIdx;
+    LocalTensor<int32_t> compactTopk;
+    LocalTensor<int32_t> compactSlots;
 };
 
 // 块级解析微缓存（寄存器级）：源侧 (reqId,srcLogical)→{源块基址,段号}、请求级
@@ -139,7 +152,9 @@ static inline __aicore__ bool RmtUbInit(TPipe &pipe, RmtUbCache &c, const DsaGat
     const uint64_t hostElems = RmtRoundUp(static_cast<uint64_t>(args->hostPoolCapacity) * args->hostTableWidth, 8);
     const uint64_t blkElems = RmtRoundUp(args->hostBlkNum, 4);
     const uint64_t chunkElems = RmtRoundUp(DSA_RMT_CHUNK_PAIRS, 8);
-    const uint64_t total = (poolElems + resElems + hostElems) * 4 + blkElems * 8 * 2 + chunkElems * 4 * 3 * 2;
+    const uint64_t cmpBytes = RmtRoundUp(chunkElems / 8, 32);  // ③ 位图 + 对齐余量
+    const uint64_t total = (poolElems + resElems + hostElems) * 4 + blkElems * 8 * 2 + chunkElems * 4 * 3 * 2 +
+                           chunkElems * 4 * 4 + cmpBytes;  // ③ 追加 arange+三紧凑流
     if (poolElems == 0 || resElems == 0 || hostElems == 0 || blkElems == 0 || total > DSA_RMT_UB_TABLE_BUDGET) {
         return false;
     }
@@ -154,6 +169,11 @@ static inline __aicore__ bool RmtUbInit(TPipe &pipe, RmtUbCache &c, const DsaGat
     pipe.InitBuffer(c.b.bTopk, static_cast<uint32_t>(chunkElems * 4));
     pipe.InitBuffer(c.b.bSlots, static_cast<uint32_t>(chunkElems * 4));
     pipe.InitBuffer(c.b.bMask, static_cast<uint32_t>(chunkElems * 4));
+    pipe.InitBuffer(c.bArange, static_cast<uint32_t>(chunkElems * 4));
+    pipe.InitBuffer(c.bCmp, static_cast<uint32_t>(cmpBytes));
+    pipe.InitBuffer(c.bIdx, static_cast<uint32_t>(chunkElems * 4));
+    pipe.InitBuffer(c.bCTopk, static_cast<uint32_t>(chunkElems * 4));
+    pipe.InitBuffer(c.bCSlots, static_cast<uint32_t>(chunkElems * 4));
     c.poolIdx = c.bPool.Get<int32_t>();
     c.resTbl = c.bRes.Get<int32_t>();
     c.hostTbl = c.bHost.Get<int32_t>();
@@ -165,13 +185,23 @@ static inline __aicore__ bool RmtUbInit(TPipe &pipe, RmtUbCache &c, const DsaGat
     c.b.topk = c.b.bTopk.Get<int32_t>();
     c.b.slots = c.b.bSlots.Get<int32_t>();
     c.b.mask = c.b.bMask.Get<int32_t>();
+    c.arange = c.bArange.Get<int32_t>();
+    c.cmpMask = c.bCmp.Get<uint8_t>();
+    c.compactIdx = c.bIdx.Get<int32_t>();
+    c.compactTopk = c.bCTopk.Get<int32_t>();
+    c.compactSlots = c.bCSlots.Get<int32_t>();
     RmtCopyTensor(c.poolIdx, args->requestPoolIndices, static_cast<uint32_t>(poolElems));
     RmtCopyTensor(c.resTbl, args->residentBlockTable, static_cast<uint32_t>(resElems));
     RmtCopyTensor(c.hostTbl, args->hostBlockTable, static_cast<uint32_t>(hostElems));
     RmtCopyTensor(c.chIdx, args->rmtChannelIdx, static_cast<uint32_t>(blkElems));
     RmtCopyTensor(c.kvAddr, args->rmtKvAddr, static_cast<uint32_t>(blkElems));
+    for (uint32_t k = 0; k < chunkElems; k++) {  // ③ 常量下标源（一次构建）
+        c.arange.SetValue(k, static_cast<int32_t>(k));
+    }
     SetFlag<HardEvent::MTE2_V>(0);
     WaitFlag<HardEvent::MTE2_V>(0);
+    SetFlag<HardEvent::S_V>(0);  // ③ 标量写 arange → 向量读可见
+    WaitFlag<HardEvent::S_V>(0);
     return true;
 }
 
@@ -181,6 +211,31 @@ static __aicore__ inline void RmtPrefetchChunk(const DsaGatherRmtArgs *args, Rmt
     RmtCopyTensor(cb.topk, args->topkTokenPositions + start * 4, elems);
     RmtCopyTensor(cb.slots, args->residentSlots + start * 4, elems);
     RmtCopyTensor(cb.mask, args->missMask + start * 4, elems);
+}
+
+// ③ chunk 稀疏分级预扫：mask 向量比较成压缩位图，GatherMask 保序紧凑原始下标
+// 并回带计数；部分命中再紧凑 topk/slots（全命中 chunk 直通路径不用，不填）。
+// 返回 chunk 内命中数。Compares 长度按 int32 向量重复拍 64 对齐（[elems,alignLen)
+// 尾部为预取未覆盖的 UB 残值，位图可能非零但 GatherMask len=elems 不取）；位图/
+// 紧凑流 VECCALC 向量写，V_S 同步后标量读（事件 2 专用于此，MTE2_V 0/1 归分块
+// 双缓冲）。API 形制对齐 bsa_select_block_mask 同族先例（Compares/GatherMask/
+// PipeBarrier/V_S）。elems 必须与本 chunk 预取长度一致（RoundUp(ce-cs,8)）。
+static inline __aicore__ uint64_t RmtCompactChunk(RmtUbCache &c, RmtChunkBuf &cb, uint32_t elems)
+{
+    const uint32_t alignLen = static_cast<uint32_t>(RmtRoundUp(elems, 64));
+    Compares<int32_t, uint8_t>(c.cmpMask, cb.mask, 0, AscendC::CMPMODE::NE, alignLen);
+    PipeBarrier<PIPE_V>();
+    uint64_t cnt = 0;
+    GatherMask(c.compactIdx, c.arange, c.cmpMask.ReinterpretCast<uint16_t>(), true, elems, {1, 1, 0, 0}, cnt);
+    if (cnt != elems) {
+        uint64_t cnt2 = 0;
+        uint64_t cnt3 = 0;
+        GatherMask(c.compactTopk, cb.topk, c.cmpMask.ReinterpretCast<uint16_t>(), true, elems, {1, 1, 0, 0}, cnt2);
+        GatherMask(c.compactSlots, cb.slots, c.cmpMask.ReinterpretCast<uint16_t>(), true, elems, {1, 1, 0, 0}, cnt3);
+    }
+    SetFlag<HardEvent::V_S>(2);
+    WaitFlag<HardEvent::V_S>(2);
+    return cnt;
 }
 
 // 三层校验 + miss 闸门；返回 false 表示本 pair 不搬运。
@@ -232,16 +287,13 @@ static inline __aicore__ bool RmtResolvePair(const DsaGatherRmtArgs *args, uint6
     return true;
 }
 
-static inline __aicore__ bool RmtResolvePairUb(const DsaGatherRmtArgs *args, int32_t i, uint64_t pair,
-                                               RmtUbCache &c, RmtChunkBuf &cb, uint64_t kvRecBytes,
-                                               uint32_t bsShift, uint32_t bsMask, RmtResolveCache &rc,
-                                               RmtPairInfo &out)
+// ③ 命中项解析共享体：miss 闸门在入口侧完成（直通分支=向量计数证明全命中、
+// 紧凑分支=GatherMask 按位图选出恒命中），故体内无 mask 读；token/slot 负值
+// 校验、三级校验、块级微缓存语义与逐 pair 直排版完全一致。
+static inline __aicore__ bool RmtResolveHit(const DsaGatherRmtArgs *args, uint64_t pair, int32_t token,
+                                            int32_t slot, RmtUbCache &c, uint64_t kvRecBytes, uint32_t bsShift,
+                                            uint32_t bsMask, RmtResolveCache &rc, RmtPairInfo &out)
 {
-    if (cb.mask(i) == 0) {  // miss 闸门前置：非命中 pair 一次 UB 读即出局（零除法、零缓存逻辑）
-        return false;
-    }
-    const int32_t token = cb.topk(i);
-    const int32_t slot = cb.slots(i);
     if (token < 0 || slot < 0) {
         return false;
     }
@@ -465,18 +517,47 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
             }
             const uint64_t lo = (pairBegin > cs) ? pairBegin : cs;
             const uint64_t hi = (pairEnd < ce) ? pairEnd : ce;
-            for (uint64_t pair = lo; pair < hi; ++pair) {
-                RmtPairInfo rp;
-                if (!RmtResolvePairUb(args, static_cast<int32_t>(pair - cs), pair, cache, *cur, kvRecBytes,
-                                      bsShift, bsMask, rc, rp)) {
-                    continue;
+            // ③ 分级：向量预扫计数；全命中直通（免逐 pair mask 读），部分命中只迭代紧凑命中项
+            const uint32_t elems = static_cast<uint32_t>(RmtRoundUp(ce - cs, 8));  // 与本 chunk 预取一致
+            const uint64_t cnt = RmtCompactChunk(cache, *cur, elems);
+            if (cnt == elems) {
+                for (uint64_t pair = lo; pair < hi; ++pair) {
+                    RmtPairInfo rp;
+                    const int32_t i = static_cast<int32_t>(pair - cs);
+                    if (!RmtResolveHit(args, pair, cur->topk(i), cur->slots(i), cache, kvRecBytes, bsShift,
+                                       bsMask, rc, rp)) {
+                        continue;
+                    }
+                    const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp, pair + 1 == hi, pair, kvRecBytes,
+                                                    pending, committed, copied);
+                    if (ec != 0) {
+                        DsaRmtStatusFinish(w, ec);
+                        DsaRmtKernelEpilogue();
+                        return;
+                    }
                 }
-                const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp, pair + 1 == hi, pair, kvRecBytes,
-                                                pending, committed, copied);
-                if (ec != 0) {
-                    DsaRmtStatusFinish(w, ec);
-                    DsaRmtKernelEpilogue();
-                    return;
+            } else {
+                for (uint64_t k = 0; k < cnt; ++k) {
+                    const int32_t kk = static_cast<int32_t>(k);
+                    const uint64_t pair = cs + static_cast<uint64_t>(cache.compactIdx(kk));
+                    if (pair < lo) {  // 核间下边界残段（8 对齐）
+                        continue;
+                    }
+                    if (pair >= hi) {  // 保序紧凑：越上界即终止
+                        break;
+                    }
+                    RmtPairInfo rp;
+                    if (!RmtResolveHit(args, pair, cache.compactTopk(kk), cache.compactSlots(kk), cache,
+                                       kvRecBytes, bsShift, bsMask, rc, rp)) {
+                        continue;
+                    }
+                    const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp, pair + 1 == hi, pair, kvRecBytes,
+                                                    pending, committed, copied);
+                    if (ec != 0) {
+                        DsaRmtStatusFinish(w, ec);
+                        DsaRmtKernelEpilogue();
+                        return;
+                    }
                 }
             }
             cs = ce;
