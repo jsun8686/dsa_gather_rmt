@@ -14,7 +14,10 @@
  * 缓存（源 (reqId,srcLogical)→{基址,段号}、请求级 poolEntry、目标 dstLogical
  * →dstBlk，命中免五表串行读链，请求切换三键同失）；chunk 稀疏分级（向量
  * Compare+GatherMask 预扫计数并紧凑{下标,topk,slots}，全命中 chunk 直通免逐
- * pair mask 读、部分命中只迭代命中项——零路径标量开销向量化摊零，仅 UB 路径）。
+ * pair mask 读、部分命中只迭代命中项——零路径标量开销向量化摊零，仅 UB 路径）；
+ * ② 4 路批量展开（同序先解析后投递：后继 pair 的 UB 读延迟与前驱解析/投递
+ * 时序互叠，解析调用序不变故微缓存演化不变；投递错误出循环统一回写——错误
+ * 后仅延迟 finish、无任何后续副作用）。
  * 搬运：asc::asccomm<UB_CTP> 批量 read_nbi（单记录单 SGE WQE = 1 WQEBB，批量缓冲满
  * 32 条 batch_commit，在途达 512 条界护 Drain，收尾一次 Drain）。单记录单流提交，
  * CQE 顺序自洽。
@@ -519,48 +522,168 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
             }
             const uint64_t lo = (pairBegin > cs) ? pairBegin : cs;
             const uint64_t hi = (pairEnd < ce) ? pairEnd : ce;
-            // ③ 分级：向量预扫计数；全命中直通（免逐 pair mask 读），部分命中只迭代紧凑命中项
+            // ③ 分级 + ② 4 路展开：同序先解析后投递（后继 pair 的 UB 读延迟与前驱
+            // 解析/投递互叠；解析调用序与逐 pair 版完全一致 → 微缓存演化不变）；投递
+            // 错误置 ecErr 出循环统一回写（错误后仅延迟 finish，无后续投递/提交）。
             const uint32_t elems = static_cast<uint32_t>(RmtRoundUp(ce - cs, 8));  // 与本 chunk 预取一致
             const uint64_t cnt = RmtCompactChunk(cache, *cur, elems);
-            if (cnt == elems) {
-                for (uint64_t pair = lo; pair < hi; ++pair) {
+            uint64_t ecErr = 0;
+            if (cnt == elems) {  // 直通：全命中（向量计数证明），免逐 pair mask 读
+                uint64_t pair = lo;
+                while (ecErr == 0 && hi - pair >= 4) {
+                    const int32_t i0 = static_cast<int32_t>(pair - cs);
+                    RmtPairInfo rp0, rp1, rp2, rp3;
+                    const bool ok0 = RmtResolveHit(args, pair + 0, cur->topk(i0 + 0), cur->slots(i0 + 0),
+                                                   cache, kvRecBytes, bsShift, bsMask, rc, rp0);
+                    const bool ok1 = RmtResolveHit(args, pair + 1, cur->topk(i0 + 1), cur->slots(i0 + 1),
+                                                   cache, kvRecBytes, bsShift, bsMask, rc, rp1);
+                    const bool ok2 = RmtResolveHit(args, pair + 2, cur->topk(i0 + 2), cur->slots(i0 + 2),
+                                                   cache, kvRecBytes, bsShift, bsMask, rc, rp2);
+                    const bool ok3 = RmtResolveHit(args, pair + 3, cur->topk(i0 + 3), cur->slots(i0 + 3),
+                                                   cache, kvRecBytes, bsShift, bsMask, rc, rp3);
+                    if (ok0) {
+                        const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp0, pair + 1 == hi, pair + 0,
+                                                        kvRecBytes, pending, committed, copied);
+                        if (ec != 0) {
+                            ecErr = ec;
+                            break;
+                        }
+                    }
+                    if (ok1) {
+                        const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp1, pair + 2 == hi, pair + 1,
+                                                        kvRecBytes, pending, committed, copied);
+                        if (ec != 0) {
+                            ecErr = ec;
+                            break;
+                        }
+                    }
+                    if (ok2) {
+                        const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp2, pair + 3 == hi, pair + 2,
+                                                        kvRecBytes, pending, committed, copied);
+                        if (ec != 0) {
+                            ecErr = ec;
+                            break;
+                        }
+                    }
+                    if (ok3) {
+                        const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp3, pair + 4 == hi, pair + 3,
+                                                        kvRecBytes, pending, committed, copied);
+                        if (ec != 0) {
+                            ecErr = ec;
+                            break;
+                        }
+                    }
+                    pair += 4;
+                }
+                while (ecErr == 0 && pair < hi) {  // 尾段（≤3 条）
                     RmtPairInfo rp;
                     const int32_t i = static_cast<int32_t>(pair - cs);
-                    if (!RmtResolveHit(args, pair, cur->topk(i), cur->slots(i), cache, kvRecBytes, bsShift,
-                                       bsMask, rc, rp)) {
-                        continue;
+                    if (RmtResolveHit(args, pair, cur->topk(i), cur->slots(i), cache, kvRecBytes, bsShift,
+                                      bsMask, rc, rp)) {
+                        const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp, pair + 1 == hi, pair,
+                                                        kvRecBytes, pending, committed, copied);
+                        if (ec != 0) {
+                            ecErr = ec;
+                            break;
+                        }
                     }
-                    const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp, pair + 1 == hi, pair, kvRecBytes,
-                                                    pending, committed, copied);
-                    if (ec != 0) {
-                        DsaRmtStatusFinish(w, ec);
-                        DsaRmtKernelEpilogue();
-                        return;
-                    }
+                    ++pair;
                 }
-            } else {
-                for (uint64_t k = 0; k < cnt; ++k) {
+            } else {  // 紧凑：只迭代命中项；保序升序，越上界置 done（组间组内均不再处理）
+                bool done = false;
+                uint64_t k = 0;
+                while (!done && ecErr == 0 && k + 4 <= cnt) {
+                    const int32_t kk = static_cast<int32_t>(k);
+                    const uint64_t pr0 = cs + static_cast<uint64_t>(cache.compactIdx(kk));
+                    const uint64_t pr1 = cs + static_cast<uint64_t>(cache.compactIdx(kk + 1));
+                    const uint64_t pr2 = cs + static_cast<uint64_t>(cache.compactIdx(kk + 2));
+                    const uint64_t pr3 = cs + static_cast<uint64_t>(cache.compactIdx(kk + 3));
+                    const bool act0 = (pr0 >= lo) && (pr0 < hi);
+                    const bool act1 = (pr1 >= lo) && (pr1 < hi);
+                    const bool act2 = (pr2 >= lo) && (pr2 < hi);
+                    const bool act3 = (pr3 >= lo) && (pr3 < hi);
+                    RmtPairInfo rp0, rp1, rp2, rp3;
+                    bool ok0 = false, ok1 = false, ok2 = false, ok3 = false;
+                    if (act0) {
+                        ok0 = RmtResolveHit(args, pr0, cache.compactTopk(kk), cache.compactSlots(kk), cache,
+                                            kvRecBytes, bsShift, bsMask, rc, rp0);
+                    }
+                    if (act1) {
+                        ok1 = RmtResolveHit(args, pr1, cache.compactTopk(kk + 1), cache.compactSlots(kk + 1),
+                                            cache, kvRecBytes, bsShift, bsMask, rc, rp1);
+                    }
+                    if (act2) {
+                        ok2 = RmtResolveHit(args, pr2, cache.compactTopk(kk + 2), cache.compactSlots(kk + 2),
+                                            cache, kvRecBytes, bsShift, bsMask, rc, rp2);
+                    }
+                    if (act3) {
+                        ok3 = RmtResolveHit(args, pr3, cache.compactTopk(kk + 3), cache.compactSlots(kk + 3),
+                                            cache, kvRecBytes, bsShift, bsMask, rc, rp3);
+                    }
+                    if (pr3 >= hi) {  // 升序：pr3 ≥ hi ⇒ 本组尾部与后续组全部越界
+                        done = true;
+                    }
+                    if (act0 && ok0) {
+                        const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp0, pr0 + 1 == hi, pr0,
+                                                        kvRecBytes, pending, committed, copied);
+                        if (ec != 0) {
+                            ecErr = ec;
+                            break;
+                        }
+                    }
+                    if (act1 && ok1) {
+                        const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp1, pr1 + 1 == hi, pr1,
+                                                        kvRecBytes, pending, committed, copied);
+                        if (ec != 0) {
+                            ecErr = ec;
+                            break;
+                        }
+                    }
+                    if (act2 && ok2) {
+                        const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp2, pr2 + 1 == hi, pr2,
+                                                        kvRecBytes, pending, committed, copied);
+                        if (ec != 0) {
+                            ecErr = ec;
+                            break;
+                        }
+                    }
+                    if (act3 && ok3) {
+                        const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp3, pr3 + 1 == hi, pr3,
+                                                        kvRecBytes, pending, committed, copied);
+                        if (ec != 0) {
+                            ecErr = ec;
+                            break;
+                        }
+                    }
+                    k += 4;
+                }
+                while (!done && ecErr == 0 && k < cnt) {  // 尾段（≤3 条）
                     const int32_t kk = static_cast<int32_t>(k);
                     const uint64_t pair = cs + static_cast<uint64_t>(cache.compactIdx(kk));
                     if (pair < lo) {  // 核间下边界残段（8 对齐）
+                        ++k;
                         continue;
                     }
                     if (pair >= hi) {  // 保序紧凑：越上界即终止
                         break;
                     }
                     RmtPairInfo rp;
-                    if (!RmtResolveHit(args, pair, cache.compactTopk(kk), cache.compactSlots(kk), cache,
-                                       kvRecBytes, bsShift, bsMask, rc, rp)) {
-                        continue;
+                    if (RmtResolveHit(args, pair, cache.compactTopk(kk), cache.compactSlots(kk), cache,
+                                      kvRecBytes, bsShift, bsMask, rc, rp)) {
+                        const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp, pair + 1 == hi, pair,
+                                                        kvRecBytes, pending, committed, copied);
+                        if (ec != 0) {
+                            ecErr = ec;
+                            break;
+                        }
                     }
-                    const uint64_t ec = RmtPostPair(asccomm, bh, resKvGm, rp, pair + 1 == hi, pair, kvRecBytes,
-                                                    pending, committed, copied);
-                    if (ec != 0) {
-                        DsaRmtStatusFinish(w, ec);
-                        DsaRmtKernelEpilogue();
-                        return;
-                    }
+                    ++k;
                 }
+            }
+            if (ecErr != 0) {  // 统一错误回写（出错误后无后续投递/提交，与逐对版同点终止）
+                DsaRmtStatusFinish(w, ecErr);
+                DsaRmtKernelEpilogue();
+                return;
             }
             cs = ce;
             RmtChunkBuf *t = cur;
