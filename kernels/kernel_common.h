@@ -21,7 +21,7 @@ constexpr uint64_t DSA_RMT_STAGE_QUEUE_OK = 0xE3;
 constexpr uint64_t DSA_RMT_STAGE_COMMIT_OK = 0xE4;
 
 // c310 收尾屏障：状态页标量 GM store 落可见（内核退出前最后一道）
-static inline void DsaRmtKernelEpilogue()
+static inline __aicore__ void DsaRmtKernelEpilogue()
 {
 #ifdef __DAV_C310__
     dsb(mem_dsb_t::DSB_ALL);

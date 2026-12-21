@@ -199,9 +199,11 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
             for (uint32_t base = 0; base < total && !failed; base += DSA_SIMT_LANES) {
                 const uint32_t idx = base + rank;
                 const uint32_t ci = (idx < hits) ? idx : hits - 1;
-                const SimtEntry e = list[ci];
-                int32_t st = ac.read_nbi(batch, reinterpret_cast<__gm__ void *>(e.dst),
-                                          reinterpret_cast<__gm__ void *>(e.src), e.pairLen & 0xFFFFFFFFULL, group);
+                const uint64_t eSrc = list[ci].src;
+                const uint64_t eDst = list[ci].dst;
+                const uint64_t ePairLen = list[ci].pairLen;
+                int32_t st = ac.read_nbi(batch, reinterpret_cast<__gm__ void *>(eDst),
+                                          reinterpret_cast<__gm__ void *>(eSrc), ePairLen & 0xFFFFFFFFULL, group);
                 if (st != 0 && pending) {
                     // 队满：先提交已成长次，rank0 drain 释放 SQ 后整组重试一次
                     const int32_t cs = ac.batch_commit(batch, group);
@@ -224,12 +226,12 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                         failed = true;
                         break;
                     }
-                    st = ac.read_nbi(batch, reinterpret_cast<__gm__ void *>(e.dst),
-                                     reinterpret_cast<__gm__ void *>(e.src), e.pairLen & 0xFFFFFFFFULL, group);
+                    st = ac.read_nbi(batch, reinterpret_cast<__gm__ void *>(eDst),
+                                     reinterpret_cast<__gm__ void *>(eSrc), ePairLen & 0xFFFFFFFFULL, group);
                 }
                 if (st != 0) {
                     if (rank == 0) {
-                        errState[0] = 0x200 + ((e.pairLen >> 32) & 0xFF) +
+                        errState[0] = 0x200 + ((ePairLen >> 32) & 0xFF) +
                                       (static_cast<uint64_t>(static_cast<uint32_t>(st)) << 16);
                     }
                     failed = true;
