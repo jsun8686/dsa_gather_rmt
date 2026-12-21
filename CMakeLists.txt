@@ -90,9 +90,4 @@ ${CMAKE_CURRENT_SOURCE_DIR}/kernels/dsa_scatter_rmt_simt.cpp
             ${CANN_ROOT}/include
         )
     endif()
-    # SIMT 内核（__global__ __vector__ 入口 + __simt_vf__）：关闭内核类型自动推断，
-    # 以入口属性显式定型（对齐 asc-comm SIMT 样例编译口径）
-    target_compile_options(dsa_rmt_kernel PRIVATE
-        $<$<COMPILE_LANGUAGE:ASC>:--cce-auto-infer-kernel-type=false>
-    )
 endif()

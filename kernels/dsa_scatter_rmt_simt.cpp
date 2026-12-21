@@ -6,7 +6,7 @@
  * 每块一条 write_nbi）。
  *
  * 执行模型：__global__ __vector__ 入口按核均分块区间，每核 asc_vf_call 起
- * 128-lane 协作组驱动本核通道（multi_channel_entity 首字段 = channels[0]，
+ * 1024-lane 协作组驱动本核通道（multi_channel_entity 首字段 = channels[0]，
  * 单通道/核；多段路由为后续项）。
  *
  * 两段：预校验遍（lane 各扫连续子块，非法表项记 lane 内线性首个，rank0 扫
@@ -32,7 +32,7 @@
 
 namespace {
 
-constexpr uint32_t DSA_SIMT_LANES = 128;
+constexpr uint32_t DSA_SIMT_LANES = 1024;
 
 __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaScatterRmtVf(
     __gm__ uint64_t *statusSlot, uint64_t srcKv, const __gm__ int32_t *srcBlkTbl, const __gm__ int32_t *dstBlkTbl,

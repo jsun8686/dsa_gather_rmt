@@ -5,7 +5,7 @@
  * 读取 per-token 记录（kv‖rope 拼接单条），URMA 单边读直写本端 resident 物理块池。
  *
  * 执行模型：__global__ __vector__ 入口按核均分 pair（request × query 槽位），
- * 每核 asc_vf_call 起 128-lane 协作组驱动本核通道（multi_channel_entity 首字段
+ * 每核 asc_vf_call 起 1024-lane 协作组驱动本核通道（multi_channel_entity 首字段
  * = channels[0]，单通道/核；多段路由为后续项）。
  *
  * chunk 两相结构（workspace 定容，逐 chunk 复用）：
@@ -36,7 +36,7 @@
 
 namespace {
 
-constexpr uint32_t DSA_SIMT_LANES = 128;          // 组宽
+constexpr uint32_t DSA_SIMT_LANES = 1024;         // 组宽（微基准实测：1024 lane 整链 23.3ns/请求，128 lane 46.8）
 constexpr uint64_t DSA_SIMT_PAIR_CHUNK = 32768;   // 每 chunk pair 上限（=清单容量）
 constexpr uint64_t DSA_SIMT_CTX_BYTES = 256;      // slice 头部 ctx 区
 constexpr uint64_t DSA_SIMT_ENTRY_BYTES = 24;     // 清单条目 {src, dst, pairLen}
