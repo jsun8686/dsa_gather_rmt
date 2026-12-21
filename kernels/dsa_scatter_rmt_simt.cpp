@@ -5,7 +5,7 @@
  * 内存池目标块（拷贝清单由调用方分配器给定：srcBlkList[i] → dstBlkList[i]，
  * 每块一条 write_nbi）。
  *
- * 执行模型：__global__ __vector__ 入口按核均分块区间，每核 asc_vf_call 起
+ * 执行模型：__global__ __vector__ 入口按核均分块区间，每核 cce::async_invoke 起
  * 1024-lane 协作组驱动本核通道（multi_channel_entity 首字段 = channels[0]，
  * 单通道/核；多段路由为后续项）。
  *
@@ -217,10 +217,11 @@ extern "C" __global__ __vector__ void dsa_scatter_rmt(uint64_t srcKv, uint64_t s
     alignas(16) __ubuf__ uint64_t errState[4];
     alignas(16) __ubuf__ uint64_t firstInv[DSA_SIMT_LANES];
 
-    asc_vf_call<DsaScatterRmtVf>(statusSlot, srcKv, reinterpret_cast<const __gm__ int32_t *>(srcBlkList),
-                                 reinterpret_cast<const __gm__ int32_t *>(dstBlkList),
-                                 reinterpret_cast<const __gm__ int64_t *>(rmtKvAddr), channel, blkBegin, blkEnd,
-                                 kvBlkBytes, srcBlkNum, dstBlkNum,
-                                 reinterpret_cast<__ubuf__ uint8_t *>(batchBuffer), errState, firstInv);
+    // ascendc 管线 dim3 版 asc_vf_call 被宏门控，直调 cce::async_invoke（同 gather）
+    cce::async_invoke<DsaScatterRmtVf>(statusSlot, srcKv, reinterpret_cast<const __gm__ int32_t *>(srcBlkList),
+                                       reinterpret_cast<const __gm__ int32_t *>(dstBlkList),
+                                       reinterpret_cast<const __gm__ int64_t *>(rmtKvAddr), channel, blkBegin,
+                                       blkEnd, kvBlkBytes, srcBlkNum, dstBlkNum,
+                                       reinterpret_cast<__ubuf__ uint8_t *>(batchBuffer), errState, firstInv);
     DsaRmtKernelEpilogue();
 }
