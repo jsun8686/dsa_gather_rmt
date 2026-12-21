@@ -189,6 +189,24 @@ uint64_t AllocStatus(uint32_t count)
     return reinterpret_cast<uint64_t>(buf);
 }
 
+uint64_t AllocWorkspace(size_t bytes)
+{
+    if (!inited) {
+        throw std::runtime_error("launcher not inited");
+    }
+    if (bytes == 0) {
+        throw std::runtime_error("alloc_workspace bytes must be positive");
+    }
+    void *buf = nullptr;
+    if (rt.aclrtMalloc(&buf, bytes, 0) != 0 || buf == nullptr) {
+        throw std::runtime_error("alloc_workspace failed, bytes=" + std::to_string(bytes));
+    }
+    if (rt.aclrtMemset(buf, bytes, 0, bytes) != 0) {
+        throw std::runtime_error("alloc_workspace memset failed, bytes=" + std::to_string(bytes));
+    }
+    return reinterpret_cast<uint64_t>(buf);
+}
+
 void ClearStatus(uint64_t statusAddr, uint32_t slots)
 {
     if (!inited) {

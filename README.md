@@ -17,7 +17,7 @@ dsa_rmt 提供两个跨 NPU 设备的远端内存搬运算子，基于 AIV 直�
 
 ```
 common/    算子 ABI（dsa_rmt_types.h）+ 建链配方/握手协议（dsa_rmt_link.h）+ EID 解析 + hcomm API 头
-kernels/   AIV fatbin（dsa_gather_rmt.cpp / dsa_scatter_rmt.cpp + kernel_common.h）
+kernels/   AIV fatbin（dsa_gather_rmt_simt.cpp / dsa_scatter_rmt_simt.cpp + kernel_common.h，SIMT 组批模型）
 host/      算子启动器（aclrt dlsym + HostArgs launch + 状态页）+ 提交层（校验/launch）
 server/    dsa_pool_server：极简远端内存 peer（HBM 段 + 建链，无池管理/无命令协议）
 ext/       dsa_rmt_ext._dsa_rmt：client 建链 + 算子 pybind 绑定（单模块）

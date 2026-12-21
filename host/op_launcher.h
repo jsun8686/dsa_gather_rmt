@@ -26,6 +26,9 @@ void LauncherClose();
 // 状态页池：count 槽 × 64B，零初始化；返回 device 地址
 uint64_t AllocStatus(uint32_t count);
 
+// 通用 device 缓冲分配（零初始化）：gather 解析工作区等（图外一次分配，地址终身固定）
+uint64_t AllocWorkspace(size_t bytes);
+
 // 状态区清零（slots 槽 × 64B）——scatter 提交前调用（launch 前清陈旧 doneSeq；
 // gather 不清：图捕获安全语义，槽生命周期由 python 池 + 内核 StatusInit 重置保证）
 void ClearStatus(uint64_t statusAddr, uint32_t slots);

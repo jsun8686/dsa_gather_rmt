@@ -42,14 +42,17 @@ void CheckCommon(uint32_t blockSize, uint32_t queryCount, uint32_t numRequests, 
 void GatherSubmit(uint64_t residentKv, uint64_t residentBlockTable, uint64_t hostBlockTable,
                   uint64_t requestPoolIndices, uint64_t topkTokenPositions, uint64_t residentSlots,
                   uint64_t missMask, uint64_t rmtMultiChannels, uint64_t rmtChannelIdx, uint64_t rmtKvAddr,
-                  uint64_t status, uint32_t numRequests, uint32_t queryCount, uint32_t blockSize,
-                  uint32_t kvDim, uint32_t kvElemSize, uint32_t hostPoolCapacity, uint32_t hostTableWidth,
-                  uint32_t residentTableWidth, uint32_t hostBlkNum, uint32_t residentBlkNum,
-                  uint64_t stream, uint32_t blockDim)
+                  uint64_t status, uint64_t workspace, uint32_t numRequests, uint32_t queryCount,
+                  uint32_t blockSize, uint32_t kvDim, uint32_t kvElemSize, uint32_t hostPoolCapacity,
+                  uint32_t hostTableWidth, uint32_t residentTableWidth, uint32_t hostBlkNum,
+                  uint32_t residentBlkNum, uint64_t stream, uint32_t blockDim)
 {
     CheckCommon(blockSize, queryCount, numRequests, kvDim, kvElemSize);
     if (blockDim == 0) {
         throw std::runtime_error("dsa_gather_rmt: blockDim must be positive");
+    }
+    if (workspace == 0) {
+        throw std::runtime_error("dsa_gather_rmt: workspace must be a valid device buffer (python 层池化分配)");
     }
     DsaGatherRmtArgs args{};
     args.residentKv = residentKv;
@@ -63,6 +66,7 @@ void GatherSubmit(uint64_t residentKv, uint64_t residentBlockTable, uint64_t hos
     args.rmtChannelIdx = rmtChannelIdx;
     args.rmtKvAddr = rmtKvAddr;
     args.status = status;
+    args.workspace = workspace;
     args.numRequests = numRequests;
     args.queryCount = queryCount;
     args.blockSize = blockSize;

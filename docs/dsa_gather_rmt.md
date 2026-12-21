@@ -11,6 +11,9 @@ token 记录，从远端内存池批量搬回本端：
   URMA 单边读整条搬运；
 - **URMA 单边读**：AIV 直驱远端内存（数据面对端零 CPU 参与），GM 直写本端
   物理块池，无 host 中转、无 UB staging；
+- **SIMT 组批提交**：每核 128-lane 协作组，各 lane 并行构造 WQE、整组统一
+  发布（队列满自动提交-释放-重试）；解析工作区（GM，定容 786944 B/核）由
+  python 层池化分配，调用方无感知；
 - **逐记录搬运开关**：`miss_mask` 为唯一闸门，命中/非法记录零搬运；
 - **原生多核**：记录对（pair）按核均分，每核独占通信通道，核间零依赖。
 
@@ -110,8 +113,9 @@ dstAddr   = resident_kv 基址 + (dstBlk * block_size + slot % block_size) * kvR
 - 任务单元为 pair，`pairCount = num_requests * query_count`；
 - pair 区间按核均分（尾核 +1），核间零依赖、无通信，天然多核（单核句柄
   即单核）；
-- 每核一条独立通信通道（独立 Jetty/SQ，提交物理隔离），源物理块所在段由
-  `rmt_mc_index` 路由；
+- 每核一条独立通信通道（独立 Jetty/SQ，提交物理隔离），通道由
+  `rmt_mc_list` 逐核给定；本版为单段拓扑（每核恒一通道，`rmt_mc_index`
+  保留为段路由表位，多段混批为后续项）；
 - 状态页每核独占 64B 槽，`result` 逐核校验。
 
 ## 6. 状态页与错误码
@@ -127,6 +131,9 @@ dstAddr   = resident_kv 基址 + (dstBlk * block_size + slot % block_size) * kvR
 | `0x2xx` | 记录 WQE 追加失败 | 低 8 位 pair 低位，`[16:24]` 通信库返回码 |
 | `0x4xx` | batch_commit 失败 | `[16:24]` 通信库返回码 |
 | `0x5xx` | drain 失败 | 同上 |
+
+SIMT 组批失败为组一致（无法逐 lane 定位），`0x2xx` 低 8 位归因为该轮
+rank0 条目的 pair 低位。
 
 ## 7. 使用示例
 
@@ -147,7 +154,9 @@ npu_dsa_gather_rmt_result(h)
 
 配套写入（池导出/换出）：[dsa_scatter_rmt](dsa_scatter_rmt.md)。
 
-## 8. 性能实测
+## 8. 性能特征
 
-跨机 IO 矩阵（介质 × block-dim × 单记录字节）与单核参考点见
-[dsa_gather_rmt_io_bench.md](dsa_gather_rmt_io_bench.md)。
+- 单边读：对端数据面零 CPU 参与，读路径只有 client 侧 AIV；
+- SIMT 组批提交：128 lane 并行构造 WQE、整组统一发布，单核下发速率较标量
+  逐条提交路径为高（同吞吐所需核数成比例下降）；
+- GM 直读直写：无 UB staging、无额外拷贝。

@@ -9,6 +9,8 @@
   两侧均为块管理池，与 vLLM PagedAttention 的块式 KV cache 布局一致；
 - **整块单 WQE**：每块一条 URMA 单边写（数据面对端零 CPU 参与），记录为
   kv‖rope 拼接的连续字节串（单区布局，整块连续搬运）；
+- **SIMT 组批提交**：每核 128-lane 协作组，各 lane 并行构造 WQE、整组统一
+  发布（队列满自动提交-释放-重试）；
 - **原生多核**：块区间按核均分，每核独占通信通道，核间零依赖。
 
 ## 2. 接口定义
@@ -72,7 +74,9 @@ seg   = rmt_mc_index[dst_blk_list[i]]      # get_handle_ref 的 channel_idx
 ## 5. 多核并行模型
 
 - 块区间 `[0, blk_cnt)` 按核均分（尾核 +1），核间零依赖、无通信；
-- 每核一条独立通信通道（独立 Jetty/SQ），目标块所在段由 `rmt_mc_index` 路由；
+- 每核一条独立通信通道（独立 Jetty/SQ），通道由 `rmt_mc_list` 逐核给定；
+  本版为单段拓扑（每核恒一通道，`rmt_mc_index` 保留为段路由表位，多段混批
+  为后续项）；
 - 并行核数 = `rmt_mc_list` 长度（= 建链时的 `n_cores`）。
 
 ## 6. 状态页与错误码
@@ -89,6 +93,9 @@ seg   = rmt_mc_index[dst_blk_list[i]]      # get_handle_ref 的 channel_idx
 | `0x2xx` | 块 WQE 追加失败 | 低 8 位块序低位，`[16:24]` 通信库返回码 |
 | `0x4xx` | batch_commit 失败 | `[16:24]` 通信库返回码 |
 | `0x5xx` | drain 失败 | 同上 |
+
+SIMT 组批失败为组一致（无法逐 lane 定位），`0x2xx` 低 8 位归因为该轮
+rank0 条目的块序低位。
 
 ## 7. 使用示例
 
@@ -111,7 +118,7 @@ npu_dsa_scatter_rmt_result(h)
 ## 8. 性能特征
 
 - 单边写：对端数据面零 CPU 参与，写路径只有 client 侧 AIV；
-- 整块单 WQE（128KB 量级）：WQE 条数比逐 token 提交少约两个数量级，批量缓冲
-  满 32 WQEBB 一次 `batch_commit`，在途达 512 条自动界护 `drain`（拷贝清单
-  长度无上界时防 SQ/CQ 溢出），收尾一次 `drain`；
+- 整块单 WQE（128KB 量级）：WQE 条数比逐 token 提交少约两个数量级；SIMT
+  组批每 128 块一轮统一发布（队列满自动提交-释放-重试），拷贝清单长度无上界
+  （chunk 循环吸收），收尾一次 `drain`；
 - GM 直读直写：无 UB staging、无额外拷贝。

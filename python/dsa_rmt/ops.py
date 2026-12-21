@@ -23,10 +23,19 @@ import dsa_rmt_ext._dsa_rmt as _dsa_rmt
 
 _STATUS_POOL_SLOTS = 48  # 每 device 池化槽数（64B/槽；block_dim 单次全占池深）
 
+# gather 解析工作区（SIMT 组批，定容逐 chunk 复用；口径与内核 DSA_SIMT_* 同源）
+_WS_CTX_BYTES = 256        # slice 头部 ctx 区
+_WS_PAIR_CHUNK = 32768     # 每 chunk pair 上限（=清单容量）
+_WS_ENTRY_BYTES = 24       # 清单条目 {src, dst, pairLen}
+_WS_SLICE_BYTES = _WS_CTX_BYTES + _WS_PAIR_CHUNK * _WS_ENTRY_BYTES  # 786944B/核
+
 _DTYPES = {torch.float16, torch.bfloat16, torch.int8}  # 单记录单 dtype
 
 # status 槽池：device index -> [base_addr, cursor]；图外首次分配后地址终身固定
 _STATUS_POOL = {}
+
+# gather 工作区池：(device index, block_dim) -> base_addr；图外首次分配后地址终身固定
+_WORKSPACE_POOL = {}
 
 
 def _acquire_status(device, block_dim):
@@ -40,6 +49,14 @@ def _acquire_status(device, block_dim):
     addr = pool[0] + pool[1] * 64
     pool[1] = (pool[1] + block_dim) % _STATUS_POOL_SLOTS
     return addr
+
+
+def _acquire_workspace(device, block_dim):
+    """gather 工作区（定容 block_dim × 786944B；图捕获安全：首跑已图外分配）."""
+    key = (device.index if device.index is not None else torch.npu.current_device(), block_dim)
+    if key not in _WORKSPACE_POOL:
+        _WORKSPACE_POOL[key] = _dsa_rmt.alloc_workspace(_WS_SLICE_BYTES * block_dim)
+    return _WORKSPACE_POOL[key]
 
 
 class DsaRmtOpStatus(NamedTuple):
@@ -127,12 +144,13 @@ def npu_dsa_gather_rmt_submit(resident_kv, resident_block_table, host_block_tabl
         rmt_mc_list, rmt_mc_index, rmt_kv_addr)
     bd = int(rmt_mc_list.shape[0])
     st = _acquire_status(resident_kv.device, bd)
+    ws = _acquire_workspace(resident_kv.device, bd)
     stream = torch.npu.current_stream().npu_stream
     _dsa_rmt.gather_submit(
         resident_kv.data_ptr(), resident_block_table.data_ptr(), host_block_table.data_ptr(),
         request_pool_indices.data_ptr(), topk_token_positions.data_ptr(), resident_slots.data_ptr(),
         miss_mask.data_ptr(), rmt_mc_list.data_ptr(), rmt_mc_index.data_ptr(), rmt_kv_addr.data_ptr(),
-        st, nreq, topk_token_positions.shape[1], bs, kv_dim, kv_elem,
+        st, ws, nreq, topk_token_positions.shape[1], bs, kv_dim, kv_elem,
         host_block_table.shape[0], host_block_table.shape[1], resident_block_table.shape[1],
         host_blk, res_blk, stream, bd)
     return DsaRmtOpStatus(st, bd)

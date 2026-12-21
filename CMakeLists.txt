@@ -72,8 +72,8 @@ if(_TARGET STREQUAL "kernel" OR _TARGET STREQUAL "all")
     endif()
 
     ascendc_fatbin_library(dsa_rmt_kernel
-${CMAKE_CURRENT_SOURCE_DIR}/kernels/dsa_gather_rmt.cpp
-${CMAKE_CURRENT_SOURCE_DIR}/kernels/dsa_scatter_rmt.cpp
+${CMAKE_CURRENT_SOURCE_DIR}/kernels/dsa_gather_rmt_simt.cpp
+${CMAKE_CURRENT_SOURCE_DIR}/kernels/dsa_scatter_rmt_simt.cpp
     )
     if(COMMAND ascendc_include_directories)
         ascendc_include_directories(dsa_rmt_kernel PRIVATE
@@ -90,4 +90,9 @@ ${CMAKE_CURRENT_SOURCE_DIR}/kernels/dsa_scatter_rmt.cpp
             ${CANN_ROOT}/include
         )
     endif()
+    # SIMT 内核（__global__ __vector__ 入口 + __simt_vf__）：关闭内核类型自动推断，
+    # 以入口属性显式定型（对齐 asc-comm SIMT 样例编译口径）
+    target_compile_options(dsa_rmt_kernel PRIVATE
+        $<$<COMPILE_LANGUAGE:ASC>:--cce-auto-infer-kernel-type=false>
+    )
 endif()

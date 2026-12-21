@@ -14,7 +14,8 @@
  *
  * 错误码分段：0x1xx=块表项非法（scatter；[16:24]=1 源侧/2 目标侧）、
  * 0x2xx=WQE 追加（[16:24]=通信库返回码）、0x4xx=batch_commit、
- * 0x5xx=drain（[16:24]=通信库返回码）。
+ * 0x5xx=drain（[16:24]=通信库返回码）。SIMT 组批失败为组一致，
+ * 0x2xx 低位 pair/块序归因为该轮 rank0 条目。
  */
 
 #ifndef DSA_RMT_TYPES_H
@@ -48,6 +49,9 @@ struct DsaScatterRmtArgs {
 // ── dsa_gather_rmt（批量读）：miss 记录回源，表驱动单记录（rope 融入 kv buffer）──
 // miss_mask 唯一闸门 + pool_entry 两跳源寻址 + slot 一跳目标寻址
 // + 三层校验（索引非负/逻辑块不越表宽/物理块不越池）。
+// SIMT 组批执行：workspace 为解析工作区（GM，逐 chunk 复用），定容口径
+// DSA_GATHER_WS_SLICE_BYTES = 256 + 32768*24 = 786944 字节/核
+//（python 端按 blockDim × 786944 分配；kernels/dsa_gather_rmt_simt.cpp 同源）。
 struct DsaGatherRmtArgs {
     uint64_t residentKv;         // [P_dst, BS, 1, kvDim] 目标 KV 物理块池（原地写，rope 融入）
     uint64_t residentBlockTable; // [numReq, W_dst] int32 batch 行→目标物理块
@@ -60,6 +64,7 @@ struct DsaGatherRmtArgs {
     uint64_t rmtChannelIdx;      // [P_src] int64 源物理块→段号（channel_idx）
     uint64_t rmtKvAddr;          // [P_src] int64 源物理块→远端 kv 区基址（rope 融入）
     uint64_t status;             // 每核 64B 槽（status + blockIdx*64）
+    uint64_t workspace;          // [blockDim][786944B] 解析工作区（SIMT 组批，定容逐 chunk 复用）
     uint32_t numRequests;        // batch 行数
     uint32_t queryCount;         // 每请求 topk 槽位宽（pair_count = numReq*queryCount）
     uint32_t blockSize;          // 物理 block token 数
