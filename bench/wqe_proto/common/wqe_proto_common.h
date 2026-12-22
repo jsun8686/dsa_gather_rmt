@@ -34,10 +34,12 @@ constexpr uint32_t WP_WQE_FLAG = 0x2D;               // odr=5|fence=1|cqe=1（E3
 constexpr uint32_t WP_OP_READ = 6;             // asccomm_urma_op_code::READ
 constexpr uint32_t WP_OP_NOP = 0x11;           // asccomm_urma_op_code::NOP
 
-// ── 通道几何结构镜像（已退役——内核 resolve 已换用库类型 asc::ChannelEntity/SqContext/
-//    CqContext/RegedBufferEntity（asccomm/asccomm.h）。下列 Wp 结构保留仅作 host 侧
-//    历史参照：其 bufferInfo 多套一层 type 使 rma 联合体偏移 +8 → tokenId 读 0
-//    （E3 回读实测库值 0x010bb vs 镜像 0——勿再用于内核侧读取！）──
+// ── WpChannelEntity（实体层）：u64 指针字段镜像——库 ChannelEntity 的指针型字段在设备
+//    编译触发 "pointer address space cast" 后端错误，故实体层用 u64 镜像（实证可编译、
+//    偏移被库 static_assert 锚定：sqContextAddr@80/cqContextAddr@88/remoteBufferAddr@72）。
+//    SqContext/CqContext/RegedBufferEntity 三个 Wp 镜像已退役——内核上下文层已换库类型
+//    asc::*（修 tokenId 偏移：镜像 bufferInfo 多套一层 type → rma 联合体 +8 → 读 0，
+//    库实测 0x010bb——勿再用于内核侧读取！）──
 // CommAbiHeader（asccomm_inner_def.h:133-138）
 struct WpAbiHeader {
     uint32_t version;

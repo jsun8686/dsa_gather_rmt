@@ -152,16 +152,14 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         st(0) = WP_STAGE_ENTERED;
         WpFlushStatus(st, stGm);
 
-        // ── 通道几何解析（换用库类型 + 库自身字段路径——Wp 镜像的 bufferInfo 多套一层
-        //    type 使 rma 联合体整体偏移 +8，tokenId 读 0（mode 3 回读实测库值 0x010bb
-        //    vs 我们 0——字位级根因）；E3 同款库路径逐条照抄 inner_def.h:194-318 ──
-        __gm__ asc::ChannelEntity *ent = reinterpret_cast<__gm__ asc::ChannelEntity *>(channel);
-        __gm__ asc::SqContext *sqCtx =
-            reinterpret_cast<__gm__ asc::SqContext *>(reinterpret_cast<uintptr_t>(ent->sqContextAddr));
-        __gm__ asc::CqContext *cqCtx =
-            reinterpret_cast<__gm__ asc::CqContext *>(reinterpret_cast<uintptr_t>(ent->cqContextAddr));
-        __gm__ asc::RegedBufferEntity *rbuf =
-            reinterpret_cast<__gm__ asc::RegedBufferEntity *>(reinterpret_cast<uintptr_t>(ent->remoteBufferAddr));
+        // ── 通道几何解析（实体层=Wp 镜像 u64 字段——库 ChannelEntity 的指针型字段在
+        //    设备编译触发"pointer address space cast"后端错误；上下文层=库类型，
+        //    修 tokenId 偏移 bug（镜像 bufferInfo 多套一层 type → rma 联合体 +8 → 读 0；
+        //    库实测 0x010bb）——E3 同款库路径 inner_def.h:194-318 ──
+        __gm__ WpChannelEntity *ent = reinterpret_cast<__gm__ WpChannelEntity *>(channel);
+        __gm__ asc::SqContext *sqCtx = reinterpret_cast<__gm__ asc::SqContext *>(ent->sqContextAddr);
+        __gm__ asc::CqContext *cqCtx = reinterpret_cast<__gm__ asc::CqContext *>(ent->cqContextAddr);
+        __gm__ asc::RegedBufferEntity *rbuf = reinterpret_cast<__gm__ asc::RegedBufferEntity *>(ent->remoteBufferAddr);
         const uint64_t sqVa = sqCtx->contextInfo.ubJfs.sqVa;
         volatile uint64_t *headAddr = reinterpret_cast<volatile uint64_t *>(sqCtx->contextInfo.ubJfs.headAddr);
         volatile uint32_t *tailAddr = reinterpret_cast<volatile uint32_t *>(sqCtx->contextInfo.ubJfs.tailAddr);
