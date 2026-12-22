@@ -431,6 +431,21 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    int rc = 0;
+    // ── server 预填 pattern（提前到通道建立之前——H2D 先行，消灭 client 内核起跑
+    //    早于填充完成的读竞态（mode 3 全零根因）；对齐产品栈"启动即预填"语义）──
+    if (opt.role == "server") {
+        std::vector<uint64_t> pattern;
+        FillPattern(pattern, bufBytes / sizeof(uint64_t));
+        if (api.aclrtMemcpy(devBuf, bufBytes, pattern.data(), bufBytes, 1 /*H2D*/) != 0) {
+            printf("[wp][ERROR] pattern H2D failed\n");
+            rc = 1;
+        } else {
+            printf("[wp] server segment pre-filled (%llu bytes) before channel setup\n",
+                   (unsigned long long)bufBytes);
+        }
+    }
+
     // ── 通道建立（两侧对称：role/port/name/remoteEndpoint/exchangeAllMems）──
     ChannelHandle channel = 0;
     {
@@ -473,20 +488,8 @@ int main(int argc, char **argv)
         printf("[wp] channel READY in %lds\n", static_cast<long>(time(nullptr) - t0));
     }
 
-    int rc = 0;
     if (opt.role == "server") {
-        // ── server：段内预填 pattern，等待 client 完成信号 ──
-        {
-            std::vector<uint64_t> pattern;
-            FillPattern(pattern, bufBytes / sizeof(uint64_t));
-            if (api.aclrtMemcpy(devBuf, bufBytes, pattern.data(), bufBytes, 1 /*H2D*/) != 0) {
-                printf("[wp][ERROR] pattern H2D failed\n");
-                rc = 1;
-            } else {
-                printf("[wp] server segment filled (%llu bytes), waiting for client ...\n",
-                       (unsigned long long)bufBytes);
-            }
-        }
+        // ── server：等待 client 完成信号（pattern 已于通道建立前预填）──
         char sig = 0;
         while (recv(fd, &sig, 1, 0) > 0) {
         }

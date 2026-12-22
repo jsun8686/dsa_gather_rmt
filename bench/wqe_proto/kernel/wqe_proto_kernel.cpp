@@ -69,33 +69,40 @@ inline __aicore__ bool WpTryReserve(volatile uint64_t *headAddr, volatile uint32
     return true;
 }
 
-// 消费一条 CQE（asccomm_simt_urma.h:946-998 poll_cq 镜像）：
-//   owner 位（word0 bit2）与消费轮次奇偶相反 = 新 CQE；status/substatus 非零 = 引擎错误；
-//   entry_idx（word1 低 16 位）为完成方 SQ 槽，跳距推进 sq_tail。
+// 消费一条 CQE（asccomm_aiv_urma.h:870-939 poll_cq_impl 镜像）：
+//   **CQE 读用 ld_dev（设备读，绕 L2）**——轮询先于引擎写入时，普通 volatile 读会把零行
+//   拉进 L2，引擎写内存不失效核侧 L2 → 百万次重读命中陈旧零行 → 501 + forensic=0
+//   （mode 2 静默根因；库 :904 同款 ld_dev）。owner 位（word0 bit2）与消费轮次奇偶
+//   相反 = 新 CQE；status/substatus 非零 = 引擎错误；entry_idx（word1 低 16 位）为
+//   完成方 SQ 槽，跳距推进 sq_tail（:939 同款）。
 // 返回 0 成功 / 501 超时 / 601 CQE 状态错（现场写入 forensic）。
 inline __aicore__ int32_t WpPollOne(uint64_t cqVa, uint32_t cqeSize, uint32_t cqDepth, uint32_t cqMask,
                                     uint32_t sqDepth, uint32_t sqMask, uint32_t &cqConsume, uint32_t &sqTail,
                                     uint64_t &forensic)
 {
-    volatile uint32_t *cw = reinterpret_cast<volatile uint32_t *>(cqVa + cqeSize * (cqConsume & cqMask));
+    __gm__ uint32_t *cw = reinterpret_cast<__gm__ uint32_t *>(cqVa + cqeSize * (cqConsume & cqMask));
     const uint32_t staleParity = (cqConsume / cqDepth) & 1U;
     uint32_t retry = 0;
-    while ((((cw[0] >> 2U) & 1U) == staleParity) && retry < WP_MAX_CQ_RETRY) {
+    // DW0/DW1 一次 8B 设备读（:903-905 同款）——绕 L2 取引擎写入真值
+    uint64_t cqeWords = ld_dev(reinterpret_cast<__gm__ uint64_t *>(cw), 0);
+    uint32_t cqeFlags = static_cast<uint32_t>(cqeWords);
+    while (((cqeFlags >> 2U) & 1U) == staleParity && retry < WP_MAX_CQ_RETRY) {
+        cqeWords = ld_dev(reinterpret_cast<__gm__ uint64_t *>(cw), 0);
+        cqeFlags = static_cast<uint32_t>(cqeWords);
         ++retry;
     }
     if (retry >= WP_MAX_CQ_RETRY) {
-        forensic = cw[0];
+        forensic = cqeFlags;
         return 501;
     }
-    const uint32_t status = (cw[0] >> 24U) & 0xFFU;
-    const uint32_t subStatus = (cw[0] >> 16U) & 0xFFU;
+    const uint32_t status = (cqeFlags >> 24U) & 0xFFU;
+    const uint32_t subStatus = (cqeFlags >> 16U) & 0xFFU;
     if (status != 0U || subStatus != 0U) {
-        forensic = cw[0];
+        forensic = cqeFlags;
         return 601;
     }
-    const uint32_t completedSlot = (cw[1] & 0xFFFFU) & sqMask;
-    const uint32_t tailSlot = sqTail & sqMask;
-    sqTail += ((completedSlot + sqDepth - tailSlot) & sqMask) + 1U;
+    const uint32_t entryIdx = static_cast<uint32_t>(cqeWords >> 32U) & 0xFFFFU;
+    sqTail += ((entryIdx - sqTail) & sqMask) + 1U;
     ++cqConsume;
     return 0;
 }
@@ -267,14 +274,12 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
                 }
             }
             cLoop = GetSystemCycle() - t0;
-            // 库写 WQE 取证：Commit 后冷读环首 2 词（与手搓路径的期望值逐词 diff 的物料）
+            // 库写 WQE 取证：Commit 后 ld_dev 设备读环首 2 词（绕 L2 取真值——与手搓期望逐词 diff 的物料）
             if (ret == 0 || ret == 404) {
-                volatile uint64_t *rbRing = reinterpret_cast<volatile uint64_t *>(sqVa);
-                rbRingW0 = rbRing[0];
-                rbRingW1 = rbRing[1];
-                volatile uint64_t *rbWin = reinterpret_cast<volatile uint64_t *>(window);
-                rbWinW0 = rbWin[0];
-                rbWinW1 = rbWin[1];
+                rbRingW0 = ld_dev(reinterpret_cast<__gm__ uint64_t *>(sqVa), 0);
+                rbRingW1 = ld_dev(reinterpret_cast<__gm__ uint64_t *>(sqVa + 8U), 0);
+                rbWinW0 = ld_dev(reinterpret_cast<__gm__ uint64_t *>(window), 0);
+                rbWinW1 = ld_dev(reinterpret_cast<__gm__ uint64_t *>(window + 8U), 0);
                 lastHead0 = 0;
                 lastNReg = 0;
             }
@@ -435,16 +440,13 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
                 }
                 const int64_t tB1 = GetSystemCycle();
 
-                // ── 取证回读（判 MTE3/标量写落地）：首读该区域必失 DCache → 直读真值 ──
-                //   注意 mode 1 的窗口回读可能命中自身 store 的 DCache 行（自证一致），
-                //   其判读以 CQE 结果为准；mode 0 的两处回读均为冷读（真值）。
+                // ── 取证回读（判写落地）：ld_dev 设备读绕 L2——引擎/内存视角真值
+                //   （volatile 冷读只证明 CPU 侧可见，CQE 根因教训后一律用设备读）──
                 {
-                    volatile uint64_t *rbRing = reinterpret_cast<volatile uint64_t *>(sqVa + wqeSize * (head0 & sqMask));
-                    rbRingW0 = rbRing[0];
-                    rbRingW1 = rbRing[1];
-                    volatile uint64_t *rbWin = reinterpret_cast<volatile uint64_t *>(window);
-                    rbWinW0 = rbWin[0];
-                    rbWinW1 = rbWin[1];
+                    rbRingW0 = ld_dev(reinterpret_cast<__gm__ uint64_t *>(sqVa + wqeSize * (head0 & sqMask)), 0);
+                    rbRingW1 = ld_dev(reinterpret_cast<__gm__ uint64_t *>(sqVa + wqeSize * (head0 & sqMask) + 8U), 0);
+                    rbWinW0 = ld_dev(reinterpret_cast<__gm__ uint64_t *>(window), 0);
+                    rbWinW1 = ld_dev(reinterpret_cast<__gm__ uint64_t *>(window + 8U), 0);
                 }
 
                 // ── S5 回收：消费本批 chunk 个 CQE，返还信用 ──
