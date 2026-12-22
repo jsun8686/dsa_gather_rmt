@@ -23,12 +23,10 @@ import dsa_rmt_ext._dsa_rmt as _dsa_rmt
 
 _STATUS_POOL_SLOTS = 48  # 每 device 池化槽数（64B/槽；block_dim 单次全占池深）
 
-# gather 解析工作区（SIMT 波次结构；口径与 common/dsa_rmt_types.h DSA_SIMT_* 同源）
+# gather 解析工作区（SIMT 逐记录轮次结构；口径与 common/dsa_rmt_types.h DSA_SIMT_* 同源）
 _WS_CTX_BYTES = 256        # slice 头部 ctx 区
 _WS_ENTRY_BYTES = 24       # 清单条目 {dst, blkOff, pairLen}
-_WS_WAVE_SLOTS = 32        # 每波块数（= 波次子组宽 warp）
-_WS_RING_WAVES = 2         # staging 环半区数
-_WS_LIST_CAP = 262144      # 清单条目上限（超此值多 chunk，池按 chunk 重拉——契约注记）
+_WS_LIST_CAP = 262144      # 清单条目上限（超此值多 chunk 逐 chunk 复用——契约注记）
 
 _DTYPES = {torch.float16, torch.bfloat16, torch.int8}  # 单记录单 dtype
 
@@ -53,12 +51,11 @@ def _acquire_status(device, block_dim):
     return addr
 
 
-def _acquire_workspace(device, block_dim, pairs, block_bytes):
-    """gather 工作区（slice = ctx + 清单 + staging 环，按需增长；图捕获安全：
+def _acquire_workspace(device, block_dim, pairs):
+    """gather 工作区（slice = ctx + 清单，按 pair 数定容、按需增长；图捕获安全：
     捕获期需求与 warmup 一致，命中既有分配零拷贝）。返回 (基址, slice 字节数)。"""
     key = (device.index if device.index is not None else torch.npu.current_device(), block_dim)
-    slice_bytes = _WS_CTX_BYTES + min(pairs, _WS_LIST_CAP) * _WS_ENTRY_BYTES + \
-        _WS_RING_WAVES * _WS_WAVE_SLOTS * block_bytes
+    slice_bytes = _WS_CTX_BYTES + min(pairs, _WS_LIST_CAP) * _WS_ENTRY_BYTES
     total_bytes = slice_bytes * block_dim
     pool = _WORKSPACE_POOL.get(key)
     if pool is None or pool[1] < total_bytes:
@@ -153,8 +150,7 @@ def npu_dsa_gather_rmt_submit(resident_kv, resident_block_table, host_block_tabl
     bd = int(rmt_mc_list.shape[0])
     st = _acquire_status(resident_kv.device, bd)
     pairs = nreq * int(topk_token_positions.shape[1])
-    block_bytes = bs * kv_dim * kv_elem
-    ws, ws_slice = _acquire_workspace(resident_kv.device, bd, pairs, block_bytes)
+    ws, ws_slice = _acquire_workspace(resident_kv.device, bd, pairs)
     stream = torch.npu.current_stream().npu_stream
     _dsa_rmt.gather_submit(
         resident_kv.data_ptr(), resident_block_table.data_ptr(), host_block_table.data_ptr(),

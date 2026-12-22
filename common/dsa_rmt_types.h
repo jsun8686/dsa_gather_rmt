@@ -77,14 +77,12 @@ struct DsaGatherRmtArgs {
     uint32_t reserved;
 };
 
-// ── dsa_gather_rmt SIMT 波次布局常量（python/host/kernel 三端一致） ──────
-// workspace slice = ctx 区 + 清单（listEntries × 24B）+ staging 环（2 半区 × 32 槽
-// × 整块字节）；python 按 pair 数与整块字节数定容分配（按需增长重分配，ctx
-// 指纹机制处理地址变更）。多 chunk（pair 数超清单上限）时池按 chunk 重拉。
+// ── dsa_gather_rmt SIMT 布局常量（python/host/kernel 三端一致） ──────
+// workspace slice = ctx 区 + 清单（listEntries × 24B）；python 按 pair 数定容分配
+// （按需增长重分配，ctx 指纹机制处理地址变更）。多 chunk（pair 数超清单上限）
+// 逐 chunk 复用同一清单区。
 constexpr uint64_t DSA_SIMT_CTX_BYTES = 256;        // slice 头部 ctx 区（core0 共享）
 constexpr uint64_t DSA_SIMT_LIST_ENTRY_BYTES = 24;  // 清单条目 {dst, blkOff, pairLen}
-constexpr uint32_t DSA_SIMT_WAVE_SLOTS = 32;        // 每波块数（= 波次子组宽 warp）
-constexpr uint32_t DSA_SIMT_RING_WAVES = 2;         // staging 环半区数（串行用 1 备 1，重叠预留）
 
 // ── dsa_gather_rmt SIMT ctx（07 形态：host 预置 GM 结构体，VF 直读）──────
 // 提交时由 host 写入 workspace 头部（workspace+0，各核共享，≤256B 区）。

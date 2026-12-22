@@ -38,6 +38,14 @@ __simt_callee__ inline uint32_t asccomm_simt_urma_flag()
            ((config.cqe & 0x1U) << 5U) | ((asccomm_config_inline_en(config) & 0x1U) << 6U);
 }
 
+// fork(dsa_gather_rmt) 组批边界 CQE 模式：word0 flag 段（bits[16:24]）bit5 = cqe，
+// 即 word0 bit 21。组内仅 publisher（末 lane）的 WQE 保留 cqe=1 作轮边界完成凭据，
+// 其余 lane 清零——完成面 CQE 计数按每轮 1 个推进（见 plan_group_batch_append 与
+// has_batch_cq_space 的同步改动）。依赖 config 的有序完成（边界 CQE 落地 ⇒ 前序
+// WQE 全完成）；错误语义为轮边界超时可见（drain MAX_CQ_RETRY）。与上游 asc-comm
+// 的分歧点，勿直接同步上游覆盖。
+constexpr uint64_t ASCCOMM_SIMT_WQE_CQE_BIT = 1ULL << 21U;
+
 // Every post stages its WQE here, in lane-private storage that lives only for the duration of
 // the call. The window is always a full DWQE (two basic blocks) so that a committed post can
 // ring the doorbell straight out of it; a deferred one-BB post simply leaves the upper half
@@ -425,15 +433,16 @@ __simt_callee__ inline bool asccomm_simt_plan_batch_from_head(
 __simt_callee__ inline bool asccomm_simt_has_batch_cq_space(__ubuf__ asccomm_simt_batch_static_context* context)
 {
     // Count reserved CQEs, including pending rounds. Unsigned subtraction handles counter wrap.
+    // fork(dsa_gather_rmt): 边界 CQE 模式——每轮仅预留 1 个 CQE（publisher），原为 group_size。
     const uint32_t cq_head = asccomm_simt_wqe_cnt(context->reserved_head);
     uint32_t used_cq = cq_head - context->cached_cq_tail;
-    if (used_cq > context->cq_depth || context->group_size > context->cq_depth - used_cq) {
+    if (used_cq > context->cq_depth || 1U > context->cq_depth - used_cq) {
         auto cq_tail = reinterpret_cast<__gm__ uint32_t*>(context->cq_tail_addr);
         asc_dcci_single(cq_tail);
         context->cached_cq_tail = *cq_tail;
         used_cq = cq_head - context->cached_cq_tail;
     }
-    return used_cq <= context->cq_depth && context->group_size <= context->cq_depth - used_cq;
+    return used_cq <= context->cq_depth && 1U <= context->cq_depth - used_cq;
 }
 
 // Rings the doorbell by copying the staged 128B WQE into the DWQE window. The fence and
@@ -712,7 +721,9 @@ __simt_callee__ inline void asccomm_simt_emit_final_batch_wqe(
 {
     constexpr uint32_t sge_num = publisher ? 2U : asccomm_simt_data_desc<commit_flag, op_code, config>::sge_num;
     const uint32_t next_head = cur_head + (publisher ? ASCCOMM_URMA_DWQE_BB_CNT : context->item_bb);
-    const uint64_t word0 = asccomm_simt_batch_sqe_word0<op_code, config>(context, cur_head, next_head);
+    // fork(dsa_gather_rmt): 非 publisher lane 清 cqe 位（边界 CQE 模式）
+    const uint64_t word0 = asccomm_simt_batch_sqe_word0<op_code, config>(context, cur_head, next_head) &
+                           (publisher ? ~0ULL : ~ASCCOMM_SIMT_WQE_CQE_BIT);
     const uint64_t word1 = context->word1Base | (static_cast<uint64_t>(sge_num) << 24U);
     asccomm_simt_store_batch_vector<publisher>(
         context, first_bb, second_bb, 0U, word0, word1, context->remote_eid_l, context->remote_eid_h);
@@ -738,8 +749,10 @@ __simt_callee__ inline void asccomm_simt_emit_final_batch_wqe(
     uint32_t cur_head, const asccomm_simt_notify_desc<commit_flag, config>& desc)
 {
     const uint32_t next_head = cur_head + ASCCOMM_URMA_DWQE_BB_CNT;
+    // fork(dsa_gather_rmt): 非 publisher lane 清 cqe 位（边界 CQE 模式）
     const uint64_t word0 =
-        asccomm_simt_batch_sqe_word0<asccomm_urma_op_code::WRITE_WITH_NOTIFY, config>(context, cur_head, next_head);
+        asccomm_simt_batch_sqe_word0<asccomm_urma_op_code::WRITE_WITH_NOTIFY, config>(context, cur_head, next_head) &
+        (publisher ? ~0ULL : ~ASCCOMM_SIMT_WQE_CQE_BIT);
     const uint64_t word1 = context->word1Base | (1ULL << 24U);
     const uint64_t notify_token =
         static_cast<uint64_t>((word1 >> 32U) & 0xFFFFFU) | ((context->token_word & 0xFFFFFFFFULL) << 32U);
@@ -763,8 +776,10 @@ __simt_callee__ inline void asccomm_simt_emit_final_batch_wqe(
         sizeof(T) <= ASCCOMM_URMA_WQE_BB_SIZE - sizeof(asccomm_urma_sqe_ctx),
         "WriteValue<T>: sizeof(T) must be less equal than primitive type");
     const uint32_t next_head = cur_head + (publisher ? ASCCOMM_URMA_DWQE_BB_CNT : context->item_bb);
+    // fork(dsa_gather_rmt): 非 publisher lane 清 cqe 位（边界 CQE 模式）
     const uint64_t word0 =
-        asccomm_simt_batch_sqe_word0<asccomm_urma_op_code::WRITE, config>(context, cur_head, next_head, sizeof(T));
+        asccomm_simt_batch_sqe_word0<asccomm_urma_op_code::WRITE, config>(context, cur_head, next_head, sizeof(T)) &
+        (publisher ? ~0ULL : ~ASCCOMM_SIMT_WQE_CQE_BIT);
     uint64_t payload[2] = {0U, 0U};
     const uint8_t* value_addr = reinterpret_cast<const uint8_t*>(&desc.value);
 #pragma unroll
@@ -791,7 +806,9 @@ __simt_callee__ inline void asccomm_simt_emit_final_batch_wqe(
     uint32_t cur_head, const asccomm_simt_atomic_desc<T, commit_flag, op_code, config>& desc)
 {
     const uint32_t next_head = cur_head + ASCCOMM_URMA_DWQE_BB_CNT;
-    const uint64_t word0 = asccomm_simt_batch_sqe_word0<op_code, config>(context, cur_head, next_head);
+    // fork(dsa_gather_rmt): 非 publisher lane 清 cqe 位（边界 CQE 模式）
+    const uint64_t word0 = asccomm_simt_batch_sqe_word0<op_code, config>(context, cur_head, next_head) &
+                           (publisher ? ~0ULL : ~ASCCOMM_SIMT_WQE_CQE_BIT);
     const uint64_t word1 = context->word1Base | (1ULL << 24U);
     uint64_t operand0 = static_cast<uint64_t>(desc.value);
     uint64_t operand1 = op_code == asccomm_urma_op_code::CAS ? static_cast<uint64_t>(desc.cond) : 0U;
@@ -823,9 +840,10 @@ __simt_callee__ inline void asccomm_simt_plan_group_batch_append(__ubuf__ asccom
     context->round_start = asccomm_simt_head_idx(context->reserved_head);
     context->item_bb = post_desc::bb_cnt;
     // Reserve the final lane's DWQE in the SQ on every round so it can end the batch if the next round fails.
+    // fork(dsa_gather_rmt): 边界 CQE 模式——CQE 计数每轮 +1（publisher 的边界 CQE），
+    // 原为 +group_size；配合 emit 侧非 publisher 清 cqe 位，完成面计数严格一致。
     context->reserved_head = asccomm_simt_advance_head(
-        context->reserved_head, asccomm_simt_batch_total_bb(context->group_size, context->item_bb),
-        context->group_size);
+        context->reserved_head, asccomm_simt_batch_total_bb(context->group_size, context->item_bb), 1U);
     context->reservation_status = ASCCOMM_SUCCESS;
 }
 
@@ -836,6 +854,8 @@ template <bool collective, typename post_desc>
 __simt_callee__ inline int32_t asccomm_simt_append_planned_batch_wqe(
     __ubuf__ asccomm_simt_batch_static_context* context, uint32_t rank, uint32_t size, const post_desc& desc)
 {
+    // fork(dsa_gather_rmt): 基配置仍须声明 cqe=1——publisher 的边界 CQE 是唯一完成
+    // 凭据（有序完成 ⇒ 边界落地即前序全完成）；非 publisher 的 cqe 位在 emit 侧清除。
     static_assert(post_desc::cqe_cnt == 1U, "SIMT batch requests require CQE");
     if (context->reservation_status != ASCCOMM_SUCCESS || context->item_bb != post_desc::bb_cnt) {
         return ASCCOMM_FAILED;

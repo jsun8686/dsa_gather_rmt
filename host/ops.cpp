@@ -55,16 +55,13 @@ void GatherSubmit(uint64_t residentKv, uint64_t residentBlockTable, uint64_t hos
     if (workspace == 0) {
         throw std::runtime_error("dsa_gather_rmt: workspace must be a valid device buffer (python 层池化分配)");
     }
-    // 波次布局推导（与 python 定容公式同源）：ctx 区 + 清单 + staging 环
-    const uint64_t blkBytes = static_cast<uint64_t>(blockSize) * kvDim * kvElemSize;
-    const uint64_t ringBytes = static_cast<uint64_t>(DSA_SIMT_RING_WAVES) * DSA_SIMT_WAVE_SLOTS * blkBytes;
-    const uint64_t minBytes = DSA_SIMT_CTX_BYTES + 1024 * DSA_SIMT_LIST_ENTRY_BYTES + ringBytes;
+    // 布局推导（与 python 定容公式同源）：ctx 区 + 清单
+    const uint64_t minBytes = DSA_SIMT_CTX_BYTES + 1024 * DSA_SIMT_LIST_ENTRY_BYTES;
     if (workspaceBytes < minBytes) {
         throw std::runtime_error("dsa_gather_rmt: workspace_bytes too small, got " +
-                                 std::to_string(workspaceBytes) + " need >= " + std::to_string(minBytes) +
-                                 " (blkBytes=" + std::to_string(blkBytes) + ")");
+                                 std::to_string(workspaceBytes) + " need >= " + std::to_string(minBytes));
     }
-    const uint64_t listEntries = (workspaceBytes - DSA_SIMT_CTX_BYTES - ringBytes) / DSA_SIMT_LIST_ENTRY_BYTES;
+    const uint64_t listEntries = (workspaceBytes - DSA_SIMT_CTX_BYTES) / DSA_SIMT_LIST_ENTRY_BYTES;
     DsaGatherRmtArgs args{};
     args.residentKv = residentKv;
     args.residentBlockTable = residentBlockTable;
