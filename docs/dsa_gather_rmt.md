@@ -14,8 +14,9 @@ token 记录，从远端内存池批量搬回本端：
 - **SIMT 轮次提交（边界 CQE）**：每核 1024-lane 协作组，各 lane 每轮恰一条
   read_nbi、整轮一次组批发布；组内仅末 lane 的 WQE 生成 CQE（fork
   asccomm_src 的边界 CQE 模式——完成面 CQE 计数 = 轮数，每 WQE 完成消费税
-  摊薄 1024×，有序完成保证边界 CQE 落地即前序全完成）；在途达界护由
-  rank0 单 lane drain；解析工作区（GM，python 按 pair 数动态定容）由
+  摊薄 1024×，有序完成保证边界 CQE 落地即前序全完成）；在途达界护（聚合
+  预算 ~4096 WQE 按核分摊、下限 1 轮——多核时防聚合未决事务击穿 fabric/远端
+  容量）由 rank0 单 lane drain；解析工作区（GM，python 按 pair 数动态定容）由
   python 层池化分配，调用方无感知；
 - **逐记录搬运开关**：`miss_mask` 为唯一闸门，命中/非法记录零搬运；
 - **原生多核**：记录对（pair）按核均分，每核独占通信通道，核间零依赖。

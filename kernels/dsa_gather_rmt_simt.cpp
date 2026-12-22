@@ -14,8 +14,9 @@
  *   pairLen=(p<<32|len)}（失败零写——段内天然紧凑，无空洞/哨兵）→ 实际数二次
  *   前缀 → 扁平化（cBase 与 mask 前缀错位时各 lane 段内平移，常态零成本）。
  *   轮次段（滚动流水）：每 lane 每轮恰一条 read_nbi（src 由 blkOff 就地展开）→
- *   每轮一次组批发布；在途达界护（4096）由 rank0 单 lane drain、全员停等（停等
- *   期引擎消化在途）；收尾一次 drain；队满兜底：rank0 drain 释放后整组重试一次。
+ *   每轮一次组批发布；在途达界护（聚合预算 ~4096 按核分摊、下限 1 轮）由 rank0
+ *   单 lane drain、全员停等（停等期引擎消化在途）；收尾一次 drain；队满兜底：
+ *   rank0 drain 释放后整组重试一次。
  *   尾轮以重复末条目补齐（幂等重读，计数不含）。
  *
  * 边界 CQE（fork asccomm_src）：组内仅 publisher lane 的 WQE 产 CQE——完成面
@@ -44,9 +45,10 @@
 namespace {
 
 constexpr uint32_t DSA_SIMT_LANES = 1024;         // 组宽（微基准实测：1024 lane 整链 23.3ns/请求，128 lane 46.8）
-constexpr uint32_t DSA_SIMT_DRAIN_LIMIT = 4096;   // 在途界护：已提交未 drain 的 WQE 数（提交速率 34.7M/s >
-                                                  // 引擎消化，界护防饿死断流与 SQ 溢出；每轮 1026 BB，4 轮
-                                                  // ≈ 4100 BB < jetty sqDepth 8192 留余量）
+constexpr uint32_t DSA_SIMT_DRAIN_LIMIT = 4096;   // 聚合在途预算：全核已提交未 drain 的 WQE 总数上限（旧版
+                                                  // 实证纪律——bd8 浅在途线性到 69M/s；本版 bd8 深在途 32K
+                                                  // 塌方）。入口按 coreCount 分摊得每核界护，下限 1 轮
+                                                  // （1024）；单核全量 4 轮 ≈ 4100 BB < jetty sqDepth 8192
 // 清单布局常量与 python/host 三端同源（common/dsa_rmt_types.h）：
 // slice = ctx 区(256B) + 清单(listEntries × 24B)
 
@@ -92,8 +94,8 @@ __simt_callee__ inline bool DsaSimtResolveHit(const __gm__ SimtGatherCtx *ctx, u
 
 __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
     const __gm__ SimtGatherCtx *ctx, __gm__ uint8_t *listBase, __gm__ uint64_t *statusSlot, uint64_t channel,
-    uint64_t pairBegin, uint64_t pairEnd, __ubuf__ uint8_t *batchBuf, __ubuf__ uint32_t *counts,
-    __ubuf__ uint64_t *errState)
+    uint64_t pairBegin, uint64_t pairEnd, uint32_t drainLimit, __ubuf__ uint8_t *batchBuf,
+    __ubuf__ uint32_t *counts, __ubuf__ uint64_t *errState)
 {
     auto group = cooperative_groups::this_thread_block();
     const uint32_t rank = static_cast<uint32_t>(group.thread_rank());
@@ -250,7 +252,7 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                     break;
                 }
                 committed += DSA_SIMT_LANES;
-                if (committed >= DSA_SIMT_DRAIN_LIMIT) {
+                if (committed >= drainLimit) {
                     // 在途界护：rank0 单 lane drain（契约：单 lane 且全体发帖已返回），
                     // 其余 lane 停等——停等期引擎消化在途
                     if (rank == 0) {
@@ -334,6 +336,13 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
         static_cast<uint64_t>(coreId) * pairsPerCore + (coreId < tailCores ? coreId : tailCores);
     const uint64_t pairEnd = pairBegin + pairsPerCore + (coreId < tailCores ? 1 : 0);
 
+    // 每核在途界护 = 聚合预算 / 核数（聚合未决恒 ~4096，下限 1 轮 1024）——多核时
+    // 防聚合在途击穿 fabric/远端未决事务容量（bd8 深在途 32K 塌方根因，旧版浅在途实证）
+    uint32_t drainLimit = DSA_SIMT_DRAIN_LIMIT / coreCount;
+    if (drainLimit < DSA_SIMT_LANES) {
+        drainLimit = DSA_SIMT_LANES;
+    }
+
     __gm__ uint64_t *statusSlot = reinterpret_cast<__gm__ uint64_t *>(statusGm + static_cast<uint64_t>(coreId) * 64);
 
     if (pairBegin >= pairEnd) {
@@ -368,7 +377,7 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
     // 正路 cce::async_invoke（与 simt_api 内部实现同构）
     cce::async_invoke<DsaGatherRmtVf>(dim3(DSA_SIMT_LANES),
                                       reinterpret_cast<const __gm__ SimtGatherCtx *>(workspace), listBase,
-                                      statusSlot, channel, pairBegin, pairEnd,
+                                      statusSlot, channel, pairBegin, pairEnd, drainLimit,
                                       reinterpret_cast<__ubuf__ uint8_t *>(batchBuffer), counts, errState);
     DsaRmtKernelEpilogue();
 }
