@@ -1,0 +1,355 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+ * wqe_proto P1 内核（fatbin 设备侧编译单元，符号原名 wqe_proto）。
+ *
+ * 形态乙 P1 最小协议闭环：不经组批 API，直构 read WQE 线协议字 → MTE3 整批出货到
+ * SQ 环 → 门铃 = 边界 WQE 经 DWQE 窗口双段 MTE3 拷贝（载荷段先落、头域段最后落，
+ * 镜像 asccomm_simt_ring_dwqe 的"头域字最后"发布序）→ CQ 自管轮询回收（镜像
+ * poll_cq 的 owner 位判定 / entry_idx 跳距推进 / CQ doorbell 信用返还）。
+ *
+ * 批结构（镜像组批 API 的 publisher 语义，asccomm_simt_batch_total_bb 同账）：
+ *   nReg 条常规 WQE（1BB、sge_num=1、cqe=1）经 MTE3 写入 SQ 环 [head, head+nReg)；
+ *   末条边界 WQE（2-SGE 拆分形态、占 2BB 环账面、只写 DWQE 窗口不写环）承载本批
+ *   第 chunk 条记录——头域（w0/w1）落地即触发引擎消费整批（含窗口前全部环内 WQE，
+ *   此即组批 commit 的门铃语义）。head 推进 = nReg+2 BB；wqe_cnt 推进 = chunk。
+ *
+ * P1 专测风险（结果落状态页）：
+ *   R2 MTE3→SQ/窗口的引擎可见性与消费顺序（双段拷贝）；
+ *   R3 CQ doorbell（4B 寄存器）以 scalar volatile 写返还是否可见——若引擎在
+ *      ~cqDepth 个 CQE 后停摆，超时码 501 + 状态页 [2] cqDepth 即判决签名。
+ *
+ * 工程纪律（aiv_urma_poc 实证平移）：朴素 __global__ __aicore__、参数拍平标量、
+ * 状态页 UB 镜像 + DataCopy(MTE3) 整页写回 + SetFlag/WaitFlag<HardEvent::S_MTE3>、
+ * c310 收尾 pipe_barrier/dsb/dci。S2 标量构造（KISS；P2 升级 Reg 向量段）。
+ */
+
+#include "kernel_operator.h"
+
+#include "wqe_proto_common.h"
+
+using namespace AscendC;
+
+namespace {
+
+constexpr TEventID EVT_S_MTE3 = 0;  // 标量写 UB → MTE3 可见
+constexpr TEventID EVT_MTE3_S = 1;  // MTE3 完成 → 标量
+
+// head_addr（u64 GM）：低 32 = cur_head（BB 计数），高 32 = wqe_cnt（已提交 CQE 计数）
+// —— asccomm_simt_utils.h:49-66 同源
+inline __aicore__ uint32_t WpHeadIdx(uint64_t v)
+{
+    return static_cast<uint32_t>(v & 0xFFFFFFFFU);
+}
+
+inline __aicore__ uint32_t WpWqeCnt(uint64_t v)
+{
+    return static_cast<uint32_t>(v >> 32U);
+}
+
+inline __aicore__ uint64_t WpAdvanceHead(uint64_t v, uint32_t bbCnt, uint32_t cqeCnt)
+{
+    const uint32_t nextHead = WpHeadIdx(v) + bbCnt;
+    const uint32_t nextCnt = WpWqeCnt(v) + cqeCnt;
+    return static_cast<uint64_t>(nextHead) | (static_cast<uint64_t>(nextCnt) << 32U);
+}
+
+// SQ 空间预留（asccomm_simt_try_reserve 镜像：单生产者 RMW + 模算术空闲检查）
+inline __aicore__ bool WpTryReserve(volatile uint64_t *headAddr, volatile uint32_t *tailAddr, uint32_t sqDepth,
+                                    uint32_t bbCnt, uint32_t cqeCnt, uint64_t &headVal)
+{
+    headVal = *headAddr;
+    const uint32_t curHead = WpHeadIdx(headVal);
+    const uint32_t used = curHead - *tailAddr;
+    if (used > sqDepth || bbCnt > sqDepth - used) {
+        return false;
+    }
+    *headAddr = WpAdvanceHead(headVal, bbCnt, cqeCnt);
+    return true;
+}
+
+// 消费一条 CQE（asccomm_simt_urma.h:946-998 poll_cq 镜像）：
+//   owner 位（word0 bit2）与消费轮次奇偶相反 = 新 CQE；status/substatus 非零 = 引擎错误；
+//   entry_idx（word1 低 16 位）为完成方 SQ 槽，跳距推进 sq_tail。
+// 返回 0 成功 / 501 超时 / 601 CQE 状态错（现场写入 forensic）。
+inline __aicore__ int32_t WpPollOne(uint64_t cqVa, uint32_t cqeSize, uint32_t cqDepth, uint32_t cqMask,
+                                    uint32_t sqDepth, uint32_t sqMask, uint32_t &cqConsume, uint32_t &sqTail,
+                                    uint64_t &forensic)
+{
+    volatile uint32_t *cw = reinterpret_cast<volatile uint32_t *>(cqVa + cqeSize * (cqConsume & cqMask));
+    const uint32_t staleParity = (cqConsume / cqDepth) & 1U;
+    uint32_t retry = 0;
+    while ((((cw[0] >> 2U) & 1U) == staleParity) && retry < WP_MAX_CQ_RETRY) {
+        ++retry;
+    }
+    if (retry >= WP_MAX_CQ_RETRY) {
+        forensic = cw[0];
+        return 501;
+    }
+    const uint32_t status = (cw[0] >> 24U) & 0xFFU;
+    const uint32_t subStatus = (cw[0] >> 16U) & 0xFFU;
+    if (status != 0U || subStatus != 0U) {
+        forensic = cw[0];
+        return 601;
+    }
+    const uint32_t completedSlot = (cw[1] & 0xFFFFU) & sqMask;
+    const uint32_t tailSlot = sqTail & sqMask;
+    sqTail += ((completedSlot + sqDepth - tailSlot) & sqMask) + 1U;
+    ++cqConsume;
+    return 0;
+}
+
+inline __aicore__ void WpFlushStatus(LocalTensor<uint64_t> &st, GlobalTensor<uint64_t> &stGm)
+{
+    SetFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
+    WaitFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
+    DataCopy(stGm, st, 16);
+    SetFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
+    WaitFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
+}
+
+inline __aicore__ void WpKernelEpilogue()
+{
+#if defined(__DAV_C310__)
+    pipe_barrier(PIPE_ALL);
+    dsb(mem_dsb_t::DSB_ALL);
+    dci();
+#endif
+}
+
+}  // namespace
+
+extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t localBase, uint64_t remoteBase,
+                                                uint64_t recBytes, uint64_t nRecords, uint64_t statusAddr,
+                                                uint64_t batchSize)
+{
+    if (GetBlockIdx() == 0) {
+        int32_t ret = 0;
+        if (channel == 0 || recBytes == 0 || recBytes > 0xFFFFFFFFULL || nRecords == 0 || statusAddr == 0 ||
+            batchSize == 0 || batchSize > 4096) {
+            ret = 101;  // 参数非法
+        }
+
+        // ── 管线与缓冲 ──
+        TPipe pipe;
+        TBuf<TPosition::VECOUT> stBuf;
+        pipe.InitBuffer(stBuf, 128);
+        LocalTensor<uint64_t> st = stBuf.Get<uint64_t>();
+        TBuf<TPosition::VECCALC> batchBuf;
+        pipe.InitBuffer(batchBuf, 4096 * 8);
+        LocalTensor<uint64_t> wqe = batchBuf.Get<uint64_t>();
+        TBuf<TPosition::VECCALC> winBuf;
+        pipe.InitBuffer(winBuf, WP_DWQE_SIZE);
+        LocalTensor<uint64_t> win = winBuf.Get<uint64_t>();
+
+        GlobalTensor<uint64_t> stGm;
+        stGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(statusAddr), 16);
+        for (uint32_t i = 0; i < 16; ++i) {
+            st(i) = 0;
+        }
+        st(13) = WP_STATUS_MAGIC;
+        st(0) = WP_STAGE_ENTERED;
+        WpFlushStatus(st, stGm);
+
+        // ── 通道几何解析（标量 GM 读，resolve_post 同源）──
+        __gm__ WpChannelEntity *ent = reinterpret_cast<__gm__ WpChannelEntity *>(channel);
+        __gm__ WpSqContext *sqCtx = reinterpret_cast<__gm__ WpSqContext *>(ent->sqContextAddr);
+        __gm__ WpCqContext *cqCtx = reinterpret_cast<__gm__ WpCqContext *>(ent->cqContextAddr);
+        __gm__ WpRegedBufferEntity *rbuf = reinterpret_cast<__gm__ WpRegedBufferEntity *>(ent->remoteBufferAddr);
+        const uint64_t sqVa = sqCtx->ubJfs.sqVa;
+        volatile uint64_t *headAddr = reinterpret_cast<volatile uint64_t *>(sqCtx->ubJfs.headAddr);
+        volatile uint32_t *tailAddr = reinterpret_cast<volatile uint32_t *>(sqCtx->ubJfs.tailAddr);
+        const uint64_t dbVa = sqCtx->ubJfs.dbVa;
+        const uint32_t wqeSize = sqCtx->ubJfs.wqeSize;
+        const uint32_t sqDepth = sqCtx->ubJfs.sqDepth;
+        const uint32_t tpId = sqCtx->ubJfs.tpID;
+        const uint64_t eidL = *reinterpret_cast<volatile uint64_t *>(&sqCtx->ubJfs.remoteEID[0]);
+        const uint64_t eidH = *reinterpret_cast<volatile uint64_t *>(&sqCtx->ubJfs.remoteEID[8]);
+        const uint64_t cqVa = cqCtx->ubJfc.scqVa;
+        volatile uint32_t *cqDb = reinterpret_cast<volatile uint32_t *>(cqCtx->ubJfc.dbVa);
+        volatile uint32_t *cqTailAddr = reinterpret_cast<volatile uint32_t *>(cqCtx->ubJfc.tailAddr);
+        const uint32_t cqeSize = cqCtx->ubJfc.cqeSize;
+        const uint32_t cqDepth = cqCtx->ubJfc.cqDepth;
+        const uint32_t remoteTokenId = rbuf->bufferInfo.u.rma.protectionInfo.memInfo.ub.tokenId;
+        const uint32_t remoteTokenValue = rbuf->bufferInfo.u.rma.protectionInfo.memInfo.ub.tokenValue;
+        const uint64_t window = dbVa - WP_DWQE_DB_OFFSET;
+
+        st(1) = sqDepth;
+        st(2) = cqDepth;
+        st(3) = wqeSize | (static_cast<uint64_t>(cqeSize) << 16U);
+        if (ret == 0 && (sqDepth == 0 || (sqDepth & (sqDepth - 1U)) != 0U)) {
+            ret = 102;  // owner 位奇偶假设要求 sqDepth 为 2 的幂
+        }
+        if (ret == 0 && (wqeSize != WP_WQE_BB_SIZE || cqDepth == 0 || (cqDepth & (cqDepth - 1U)) != 0U ||
+                         cqeSize < 16)) {
+            ret = 102;
+        }
+
+        // ── 模板词（word1 两形态：常规 sge_num=1 / 边界 sge_num=2）──
+        const uint64_t word1Reg = static_cast<uint64_t>(tpId & 0xFFFFFFU) | (1ULL << 24U) |
+                                  (static_cast<uint64_t>(remoteTokenId & 0xFFFFFU) << 32U);
+        const uint64_t word1Bnd = static_cast<uint64_t>(tpId & 0xFFFFFFU) | (2ULL << 24U) |
+                                  (static_cast<uint64_t>(remoteTokenId & 0xFFFFFU) << 32U);
+
+        int64_t cConstr = 0, cShip = 0, cBell = 0, cPoll = 0, cLoop = 0;
+        uint64_t postedCqe = 0;
+        uint64_t doneBatches = 0;
+        uint32_t sqTail = *tailAddr;
+        uint32_t cqConsume = *cqTailAddr;
+        const uint32_t sqMask = sqDepth - 1U;
+        const uint32_t cqMask = cqDepth - 1U;
+        uint64_t forensic = 0;
+
+        if (ret == 0) {
+            uint64_t headVal = *headAddr;
+            for (uint64_t base = 0; base < nRecords && ret == 0;) {
+                const int64_t tLoop0 = GetSystemCycle();
+                // ── 批切分：batchSize 上限 + 环回绕钳制（常规 WQE 不跨环尾）──
+                uint32_t chunk = static_cast<uint32_t>((nRecords - base < batchSize) ? (nRecords - base) : batchSize);
+                const uint32_t ringAvail = sqDepth - (WpHeadIdx(headVal) & sqMask);
+                const uint32_t nRegMax = (ringAvail >= 3U) ? (ringAvail - 2U) : 0U;
+                if (nRegMax == 0U) {
+                    ret = 103;  // 环深度容不下最小批
+                    break;
+                }
+                if (chunk > nRegMax + 1U) {
+                    chunk = nRegMax + 1U;
+                }
+                const uint32_t nReg = chunk - 1U;
+                const uint32_t head0 = WpHeadIdx(headVal);
+
+                // ── 预留（失败 → 先回收未决 CQE 再重试，镜像 reserve_post 逐 CQE 释放）──
+                bool reserved = false;
+                for (uint32_t guard = 0; guard < 1024 && ret == 0; ++guard) {
+                    reserved = WpTryReserve(headAddr, tailAddr, sqDepth, nReg + 2U, chunk, headVal);
+                    if (reserved) {
+                        break;
+                    }
+                    const uint32_t pending = WpWqeCnt(headVal) - cqConsume;
+                    if (pending == 0U) {
+                        ret = 701;  // 无未决可回收却预留失败——计数异常
+                        break;
+                    }
+                    ret = WpPollOne(cqVa, cqeSize, cqDepth, cqMask, sqDepth, sqMask, cqConsume, sqTail, forensic);
+                }
+                if (ret == 0 && !reserved) {
+                    ret = 201;  // 预留重试耗尽
+                    break;
+                }
+                if (ret != 0) {
+                    break;
+                }
+
+                // ── S2 构造（标量 KISS）：nReg 条常规 WQE + 边界 WQE 窗口镜像 ──
+                const int64_t tC0 = GetSystemCycle();
+                for (uint32_t i = 0; i < nReg; ++i) {
+                    const uint64_t rec = base + i;
+                    const uint32_t cur = head0 + i;
+                    const uint64_t owner = ((cur & sqDepth) == 0U) ? 1ULL : 0ULL;
+                    wqe(i * 8U + 0U) = (static_cast<uint64_t>(cur + 1U) & 0xFFFFU) | (WP_WQE_CQE_BIT << 16U) |
+                                        (1ULL << 28U) | (1ULL << 29U) | (owner << 31U) |
+                                        (static_cast<uint64_t>(WP_OP_READ) << 40U);
+                    wqe(i * 8U + 1U) = word1Reg;
+                    wqe(i * 8U + 2U) = eidL;
+                    wqe(i * 8U + 3U) = eidH;
+                    wqe(i * 8U + 4U) = remoteTokenValue;
+                    wqe(i * 8U + 5U) = remoteBase + rec * recBytes;  // read 源（远端）
+                    wqe(i * 8U + 6U) = recBytes;                     // SGE：len（token_id 高 32 位为 0）
+                    wqe(i * 8U + 7U) = localBase + rec * recBytes;   // read 目的（本端）
+                }
+                {
+                    // 边界 WQE：2-SGE 拆分形态（SQE 6 词 + SGE1 2 词 + SGE2 2 词 + 零尾 6 词 = 128B 窗口镜像）
+                    const uint64_t rec = base + nReg;
+                    const uint32_t cur = head0 + nReg;  // 环账面起始（占 2BB，只写窗口不写环）
+                    const uint64_t owner = ((cur & sqDepth) == 0U) ? 1ULL : 0ULL;
+                    const uint32_t len1 = static_cast<uint32_t>(recBytes / 2U);
+                    const uint32_t len2 = static_cast<uint32_t>(recBytes - len1);
+                    const uint64_t dst = localBase + rec * recBytes;
+                    win(0) = (static_cast<uint64_t>(cur + 2U) & 0xFFFFU) | (WP_WQE_CQE_BIT << 16U) | (1ULL << 28U) |
+                             (1ULL << 29U) | (owner << 31U) | (static_cast<uint64_t>(WP_OP_READ) << 40U);
+                    win(1) = word1Bnd;
+                    win(2) = eidL;
+                    win(3) = eidH;
+                    win(4) = remoteTokenValue;
+                    win(5) = remoteBase + rec * recBytes;
+                    win(6) = len1;
+                    win(7) = dst;
+                    win(8) = len2;
+                    win(9) = dst + len1;
+                    for (uint32_t w = 10U; w < 16U; ++w) {
+                        win(w) = 0;
+                    }
+                }
+                const int64_t tC1 = GetSystemCycle();
+
+                // ── S3 出货：MTE3 整批常规 WQE → SQ 环（标量 UB → MTE3 需 S_MTE3 硬同步）──
+                if (nReg > 0U) {
+                    GlobalTensor<uint64_t> sqGm;
+                    sqGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(sqVa + wqeSize * (head0 & sqMask)),
+                                          nReg * 8U);
+                    SetFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
+                    WaitFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
+                    DataCopy(sqGm, wqe, nReg * 8U);
+                    SetFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
+                    WaitFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
+                }
+                const int64_t tS1 = GetSystemCycle();
+
+                // ── S4 门铃：双段窗口拷贝（MTE3 同管有序：载荷段先完成，头域段后落）──
+                //   载荷段 = 窗口字节 [32,128)（eid/token/addr/SGE/零尾）；头域段 = [0,32)（w0-w3）。
+                //   引擎见头域即开始消费——w0-w1 最后落地保证其余 14 词已在窗口中。
+                {
+                    GlobalTensor<uint64_t> winPgm;
+                    winPgm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(window + 32U), 12U);
+                    GlobalTensor<uint64_t> winHgm;
+                    winHgm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(window), 4U);
+                    SetFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
+                    WaitFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
+                    DataCopy(winPgm, win[4], 12U);
+                    SetFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
+                    WaitFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
+                    DataCopy(winHgm, win[0], 4U);
+                    SetFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
+                    WaitFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
+                }
+                const int64_t tB1 = GetSystemCycle();
+
+                // ── S5 回收：消费本批 chunk 个 CQE，返还信用 ──
+                for (uint32_t c = 0; c < chunk && ret == 0; ++c) {
+                    ret = WpPollOne(cqVa, cqeSize, cqDepth, cqMask, sqDepth, sqMask, cqConsume, sqTail, forensic);
+                }
+                if (ret == 0) {
+                    *cqDb = cqConsume & 0xFFFFFFU;  // CQ doorbell 信用返还（R3：scalar volatile，模式可判）
+                    *tailAddr = sqTail;             // 生产者私有账面（同核自读可见）
+                }
+                const int64_t tP1 = GetSystemCycle();
+
+                if (ret == 0) {
+                    cConstr += tC1 - tC0;
+                    cShip += tS1 - tC1;
+                    cBell += tB1 - tS1;
+                    cPoll += tP1 - tB1;
+                    postedCqe += chunk;
+                    ++doneBatches;
+                    base += chunk;
+                    cLoop += GetSystemCycle() - tLoop0;
+                }
+            }
+        }
+
+        // ── 状态页终值 + 整页写回 ──
+        st(0) = (ret == 0) ? 0 : (WP_STATUS_FAIL_BASE + static_cast<uint64_t>(ret));
+        st(4) = static_cast<uint64_t>(cConstr);
+        st(5) = static_cast<uint64_t>(cShip);
+        st(6) = static_cast<uint64_t>(cBell);
+        st(7) = static_cast<uint64_t>(cPoll);
+        st(8) = static_cast<uint64_t>(cLoop);
+        st(9) = nRecords;
+        st(10) = doneBatches;
+        st(11) = postedCqe;
+        st(12) = static_cast<uint64_t>(sqTail);
+        st(14) = forensic;
+        st(15) = 0;
+        WpFlushStatus(st, stGm);
+    }
+    WpKernelEpilogue();
+}
