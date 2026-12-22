@@ -31,6 +31,10 @@
  */
 
 #include "kernel_operator.h"
+// GatherDataCopy/GatherParams/ScatterDataCopy：本 CANN（9.3.0-beta.2）的 kernel_operator.h
+// 包含链不自动引入 gather/scatter DMA 接口头（更新版 CANN 自动含——ops-transformer 的 mrope
+// 因此免显式包含）。显式引入，头守卫幂等，新旧版本通吃。
+#include "basic_api/kernel_operator_vec_gather_intf.h"
 
 #include "resolve_vec_common.h"
 
@@ -90,7 +94,7 @@ extern "C" __global__ __aicore__ void resolve_vec(uint64_t tokenAddr, uint64_t s
         LocalTensor<uint64_t> st = stBuf.Get<uint64_t>();
 
         TBuf<TPosition::VECCALC> bTok, bSlot, bTokH, bSel, bCTok, bCSlot;
-        TBuf<TPosition::VECCALC> bSrcLog, bDstLog, bSrcLogS, bDstLogS, bSrcOff32, bDstOff32;
+        TBuf<TPosition::VECCALC> bSrcLog, bDstLog, bSrcLogS, bDstLogS, bSrcOff32, bDstOff32, bSrcOffT, bDstOffSh;
         TBuf<TPosition::VECCALC> bSrcOff64, bDstOff64, bKvOff64, bSrcBlk, bDstBlk, bSrcBlkS;
         TBuf<TPosition::VECCALC> bKv64, bKv32, bSrcScaled, bSrc32, bDstBlkT, bDstOffT, bDstScaled, bDst32;
         TBuf<TPosition::VECCALC> bIdx, bWqe;
@@ -106,6 +110,8 @@ extern "C" __global__ __aicore__ void resolve_vec(uint64_t tokenAddr, uint64_t s
         pipe.InitBuffer(bDstLogS, RV_BLK * 4);
         pipe.InitBuffer(bSrcOff32, RV_BLK * 4);
         pipe.InitBuffer(bDstOff32, RV_BLK * 4);
+        pipe.InitBuffer(bSrcOffT, RV_BLK * 4);
+        pipe.InitBuffer(bDstOffSh, RV_BLK * 4);
         pipe.InitBuffer(bSrcOff64, RV_BLK * 8);
         pipe.InitBuffer(bDstOff64, RV_BLK * 8);
         pipe.InitBuffer(bKvOff64, RV_BLK * 8);
@@ -134,6 +140,8 @@ extern "C" __global__ __aicore__ void resolve_vec(uint64_t tokenAddr, uint64_t s
         LocalTensor<int32_t> dstLogS = bDstLogS.Get<int32_t>();
         LocalTensor<int32_t> srcOff32 = bSrcOff32.Get<int32_t>();
         LocalTensor<int32_t> dstOff32 = bDstOff32.Get<int32_t>();
+        LocalTensor<int32_t> srcOffT = bSrcOffT.Get<int32_t>();
+        LocalTensor<int32_t> dstOffSh = bDstOffSh.Get<int32_t>();
         LocalTensor<int64_t> srcOff64 = bSrcOff64.Get<int64_t>();
         LocalTensor<int64_t> dstOff64 = bDstOff64.Get<int64_t>();
         LocalTensor<int64_t> kvOff64 = bKvOff64.Get<int64_t>();
@@ -187,7 +195,6 @@ extern "C" __global__ __aicore__ void resolve_vec(uint64_t tokenAddr, uint64_t s
         int64_t cLoad = 0, cMask = 0, cOff = 0, cG1 = 0, cOff2 = 0, cG2 = 0, cCon = 0, cShip = 0, cLoop = 0;
         uint64_t hitsLast = 0;
         const int32_t shift = static_cast<int32_t>(bsShift);
-        const int32_t bsMask = (1 << shift) - 1;
         const int32_t recB = static_cast<int32_t>(recBytes);
         const int32_t base32 = static_cast<int32_t>(dstBase);
 
@@ -237,8 +244,12 @@ extern "C" __global__ __aicore__ void resolve_vec(uint64_t tokenAddr, uint64_t s
                         // ── Phase off：V 逻辑索引与收集偏移 ──
                         ShiftRight(srcLog, cTok, shift, nA32);
                         ShiftRight(dstLog, cSlot, shift, nA32);
-                        Ands(srcOff32, cTok, bsMask, nA32);
-                        Ands(dstOff32, cSlot, bsMask, nA32);
+                        // Ands 不支持 int32（310 ISA 位运算标量型限 i16/u16/i64/u64）——
+                        // 算术恒等替换：off = token − (logical << bsShift)
+                        ShiftLeft(srcOffT, srcLog, shift, nA32);
+                        ShiftLeft(dstOffSh, dstLog, shift, nA32);
+                        Sub(srcOff32, cTok, srcOffT, nA32);
+                        Sub(dstOff32, cSlot, dstOffSh, nA32);
                         Muls(srcLogS, srcLog, 4, nA32);  // hostTbl 行内字节偏移
                         Muls(dstLogS, dstLog, 4, nA32);  // resTbl 行内字节偏移
                         Cast(srcOff64, srcLogS, RoundMode::CAST_NONE, nA64);
@@ -248,7 +259,10 @@ extern "C" __global__ __aicore__ void resolve_vec(uint64_t tokenAddr, uint64_t s
                         const int64_t t3 = GetSystemCycle();
 
                         // ── Phase g1：随机 int32 行收集（hostTbl + resTbl）──
-                        GatherParams gp4{static_cast<uint16_t>(nHit), 4, 4};
+                        // 构造签名 (uint16 offsetCount, uint32 len, uint32 stride)——花括号
+                        // 初始化须显式转型防窄化（mrope 同款写法）
+                        GatherParams gp4{static_cast<uint16_t>(nHit), static_cast<uint32_t>(4),
+                                         static_cast<uint32_t>(4)};
                         GatherPadParams<int32_t> pad32;
                         GatherDataCopy(srcBlk, hostTblGm, srcOff64, gp4, pad32);
                         GatherDataCopy(dstBlk, resTblGm, dstOff64, gp4, pad32);
@@ -264,7 +278,8 @@ extern "C" __global__ __aicore__ void resolve_vec(uint64_t tokenAddr, uint64_t s
                         const int64_t t5 = GetSystemCycle();
 
                         // ── Phase g2：随机 int64 收集（kvAddr）──
-                        GatherParams gp8{static_cast<uint16_t>(nHit), 8, 8};
+                        GatherParams gp8{static_cast<uint16_t>(nHit), static_cast<uint32_t>(8),
+                                         static_cast<uint32_t>(8)};
                         GatherPadParams<int64_t> pad64;
                         GatherDataCopy(kv64, kvGm, kvOff64, gp8, pad64);
                         SetFlag<HardEvent::MTE2_V>(EVT_MTE2_V);
