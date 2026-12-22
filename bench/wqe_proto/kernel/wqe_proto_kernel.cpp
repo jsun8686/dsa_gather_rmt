@@ -162,8 +162,14 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         const uint32_t wqeSize = sqCtx->ubJfs.wqeSize;
         const uint32_t sqDepth = sqCtx->ubJfs.sqDepth;
         const uint32_t tpId = sqCtx->ubJfs.tpID;
-        const uint64_t eidL = *reinterpret_cast<volatile uint64_t *>(&sqCtx->ubJfs.remoteEID[0]);
-        const uint64_t eidH = *reinterpret_cast<volatile uint64_t *>(&sqCtx->ubJfs.remoteEID[8]);
+        // remoteEID 逐字节装配（__gm__ 指针不可 reinterpret_cast 为普通指针——地址空间类型
+        // 系统约束；16 次标量字节读为初始化期一次性开销）
+        uint64_t eidL = 0;
+        uint64_t eidH = 0;
+        for (uint32_t b = 0; b < 8U; ++b) {
+            eidL |= static_cast<uint64_t>(sqCtx->ubJfs.remoteEID[b]) << (8U * b);
+            eidH |= static_cast<uint64_t>(sqCtx->ubJfs.remoteEID[8U + b]) << (8U * b);
+        }
         const uint64_t cqVa = cqCtx->ubJfc.scqVa;
         volatile uint32_t *cqDb = reinterpret_cast<volatile uint32_t *>(cqCtx->ubJfc.dbVa);
         volatile uint32_t *cqTailAddr = reinterpret_cast<volatile uint32_t *>(cqCtx->ubJfc.tailAddr);
