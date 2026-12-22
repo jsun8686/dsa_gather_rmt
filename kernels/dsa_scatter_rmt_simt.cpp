@@ -217,8 +217,10 @@ extern "C" __global__ __vector__ void dsa_scatter_rmt(uint64_t srcKv, uint64_t s
     alignas(16) __ubuf__ uint64_t errState[4];
     alignas(16) __ubuf__ uint64_t firstInv[DSA_SIMT_LANES];
 
-    // ascendc 管线 dim3 版 asc_vf_call 被宏门控，直调 cce::async_invoke（同 gather）
-    cce::async_invoke<DsaScatterRmtVf>(statusSlot, srcKv, reinterpret_cast<const __gm__ int32_t *>(srcBlkList),
+    // ascendc 管线 dim3 版 asc_vf_call 被宏门控，直调 cce::async_invoke（同 gather；
+    // 首参必须为 dim3 线程数 = 组宽）
+    cce::async_invoke<DsaScatterRmtVf>(dim3(DSA_SIMT_LANES), statusSlot, srcKv,
+                                       reinterpret_cast<const __gm__ int32_t *>(srcBlkList),
                                        reinterpret_cast<const __gm__ int32_t *>(dstBlkList),
                                        reinterpret_cast<const __gm__ int64_t *>(rmtKvAddr), channel, blkBegin,
                                        blkEnd, kvBlkBytes, srcBlkNum, dstBlkNum,
