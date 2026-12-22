@@ -338,6 +338,11 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
     ctx->hostBlkNum = hostBlkNum;
     ctx->resBlkNum = residentBlkNum;
 
+    // ctx 为入口 scalar store（经 Scalar DCache 写回），async_invoke 不隐含发布屏障：
+    // 须先 DSB_DDR 发布至 L2/GM 再启动 VF，否则 lanes 读到 memset 零值向 0 地址解引用
+    // （asccomm advance_sq→doorbell 同款生产者纪律；ops-transformer 全仓同构佐证）
+    dsb(mem_dsb_t::DSB_DDR);
+
     alignas(128) __ubuf__ uint64_t batchBuffer[32];
     alignas(16) __ubuf__ uint32_t counts[DSA_SIMT_LANES + 1];
     alignas(16) __ubuf__ uint64_t errState[4];

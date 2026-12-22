@@ -198,7 +198,16 @@ def run_point(bd, case, server_ip, server_port, device, fatbin, mode, repeat):
 
         # eager warmup 首跑（fatbin lazy load 图外纪律）+ round-trip 对拍
         h = submit()
-        torch.npu.synchronize()
+        try:
+            torch.npu.synchronize()
+        except RuntimeError:
+            # 崩溃取证：状态页飞行记录仪（word0 阶段码/终态，word1 搬运作数）
+            from dsa_rmt.ops import _dsa_rmt
+            for i in range(bd):
+                w0 = _dsa_rmt.peek_status(h.status_addr + i * 64)
+                w1 = _dsa_rmt.peek_status(h.status_addr + i * 64 + 8)
+                print("[peek] core%d w0=0x%016x w1=0x%016x" % (i, w0, w1))
+            raise
         npu_dsa_gather_rmt_result(h)
         n = golden_check(case["host_kv"], case["res_kv"],
                          case["pool_idx"], case["topk"], case["slots"], case["mask"], case["ctx"])
