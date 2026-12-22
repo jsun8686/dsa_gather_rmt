@@ -121,7 +121,7 @@ struct WpChannelEntity {
     uint64_t sqContextAddr;
     uint64_t cqContextAddr;
 };
-static_assert(sizeof(WpChannelEntity) == 104, "WpChannelEntity 布局锚定 asccomm_simt_channel_entity 头 104B");
+static_assert(sizeof(WpChannelEntity) == 96, "WpChannelEntity 布局锚定 asccomm_simt_channel_entity 头 96B");
 
 // ── kernel 参数（7 个拍平标量 + 尾槽 = 8 槽）──
 // wqe_proto(channel, localBase, remoteBase, recBytes, nRecords, statusAddr, batchSize)

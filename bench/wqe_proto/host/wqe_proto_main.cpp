@@ -455,7 +455,7 @@ int main(int argc, char **argv)
             if (status == 0) {
                 break;
             }
-            if (status >= HCOMM_CHANNEL_STATUS_FAILED_INTERNAL) {
+            if (status >= 2) {  // 0=READY 1=IN_PROGRESS >=2=FAIL（PoC 数值语义，vendored 头无命名常量）
                 printf("[wp][ERROR] channel terminal status=%d\n", status);
                 return 1;
             }
