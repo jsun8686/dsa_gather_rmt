@@ -125,8 +125,8 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
     if (GetBlockIdx() == 0) {
         int32_t ret = 0;
         if (channel == 0 || recBytes == 0 || recBytes > 0xFFFFFFFFULL || nRecords == 0 || statusAddr == 0 ||
-            batchSize == 0 || batchSize > 4096 || bellMode > 1) {
-            ret = 101;  // 参数非法
+            batchSize == 0 || batchSize > 512 || bellMode > 2) {
+            ret = 101;  // 参数非法（batch 上限 = UB 批缓冲容量：512×64B + 边界余量）
         }
 
         // ── 管线与缓冲 ──
@@ -135,7 +135,7 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         pipe.InitBuffer(stBuf, 512);  // 状态页 128B + 取证页 128B + 回读页 128B（word 32..39）
         LocalTensor<uint64_t> st = stBuf.Get<uint64_t>();
         TBuf<TPosition::VECCALC> batchBuf;
-        pipe.InitBuffer(batchBuf, 4096 * 8);
+        pipe.InitBuffer(batchBuf, 33024);  // 512 批上限 + mode 2 边界 WQE 16 词余量（32832B 实需）
         LocalTensor<uint64_t> wqe = batchBuf.Get<uint64_t>();
         TBuf<TPosition::VECCALC> winBuf;
         pipe.InitBuffer(winBuf, WP_DWQE_SIZE);
@@ -171,7 +171,7 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
             eidH |= static_cast<uint64_t>(sqCtx->ubJfs.remoteEID[8U + b]) << (8U * b);
         }
         const uint64_t cqVa = cqCtx->ubJfc.scqVa;
-        volatile uint32_t *cqDb = reinterpret_cast<volatile uint32_t *>(cqCtx->ubJfc.dbVa);
+        const uint64_t cqDbVa = cqCtx->ubJfc.dbVa;  // CQ 门铃寄存器（MMIO 族——st_dev 直写）
         volatile uint32_t *cqTailAddr = reinterpret_cast<volatile uint32_t *>(cqCtx->ubJfc.tailAddr);
         const uint32_t cqeSize = cqCtx->ubJfc.cqeSize;
         const uint32_t cqDepth = cqCtx->ubJfc.cqDepth;
@@ -302,30 +302,40 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
                     lastWinW0 = win(0);
                     lastNReg = nReg;
                     expRingW0 = wqe(0);  // 环首 WQE word0 期望（内核侧实际构造值）
+                    // mode 2：边界 WQE 实体落环（引擎扫环槽 [old,new)，窗口那套不再需要）
+                    if (bellMode == 2U) {
+                        for (uint32_t w = 0; w < 16U; ++w) {
+                            wqe(nReg * 8U + w) = win(w);
+                        }
+                    }
                 }
                 const int64_t tC1 = GetSystemCycle();
 
-                // ── S3 出货：MTE3 整批常规 WQE → SQ 环（标量 UB → MTE3 需 S_MTE3 硬同步）──
-                if (nReg > 0U) {
+                // ── S3 出货：MTE3 整批 → SQ 环（标量 UB → MTE3 需 S_MTE3 硬同步）──
+                //   mode 2 追加边界 WQE 16 词（常规+边界一段拷完，(nReg+2)×64B 对齐）
+                if (nReg > 0U || bellMode == 2U) {
+                    const uint32_t shipWords = nReg * 8U + ((bellMode == 2U) ? 16U : 0U);
                     GlobalTensor<uint64_t> sqGm;
                     sqGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(sqVa + wqeSize * (head0 & sqMask)),
-                                          nReg * 8U);
+                                          shipWords);
                     SetFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
                     WaitFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
-                    DataCopy(sqGm, wqe, nReg * 8U);
+                    DataCopy(sqGm, wqe, shipWords);
                     SetFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
                     WaitFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
                 }
                 const int64_t tS1 = GetSystemCycle();
 
                 // ── S4 门铃 ──
-                //   mode 0（MTE3）：双段窗口拷贝（同管有序：载荷段先完成，头域段后落）。
-                //     载荷段 = 窗口字节 [32,128)（eid/token/addr/SGE/零尾）；头域段 = [0,32)（w0-w3）。
-                //     引擎见头域即开始消费——w0-w1 最后落地保证其余 14 词已在窗口中。
-                //   mode 1（scalar posted store）：镜像 lib ring_batch_dwqe 的落词序——
-                //     载荷词 w15..w2 先、word1 次、word0 最后 + dsb 全栅栏（R2 实验路：窗口疑
-                //     MMIO 孔径，DMA 与 posted store 是两条硬件路径）。SQ 环仍走 MTE3。
-                if (bellMode == 0U) {
+                //   mode 2（经典 AIV 路径，asccomm_aiv_urma.h:685-695 commit_impl 同款）：
+                //     新 head 直写 dbVa 寄存器（st_dev 32 位设备写）——SIMT 的 128B DWQE 窗口
+                //     拷贝只是"没有标量寄存器写"时的补偿路径（simt_urma_def.h:31-32），经典
+                //     内核的正门铃就是这一行。S3 末尾的 MTE3_S 等待已保证环写完成可见。
+                //   mode 0（MTE3 窗口）：双段拷贝（历史负对照）。
+                //   mode 1（标量 posted store 窗口）：lib ring_batch_dwqe 落词序镜像（历史负对照）。
+                if (bellMode == 2U) {
+                    st_dev(head0 + nReg + 2U, reinterpret_cast<__gm__ uint32_t *>(dbVa), 0);
+                } else if (bellMode == 0U) {
                     GlobalTensor<uint64_t> winPgm;
                     winPgm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(window + 32U), 12U);
                     GlobalTensor<uint64_t> winHgm;
@@ -366,7 +376,8 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
                     ret = WpPollOne(cqVa, cqeSize, cqDepth, cqMask, sqDepth, sqMask, cqConsume, sqTail, forensic);
                 }
                 if (ret == 0) {
-                    *cqDb = cqConsume & 0xFFFFFFU;  // CQ doorbell 信用返还（R3：scalar volatile，模式可判）
+                    // CQ 门铃信用返还（经典路径 :972 同款——cqDb 在 MMIO 寄存器族，st_dev 直写）
+                    st_dev(cqConsume & 0xFFFFFFU, reinterpret_cast<__gm__ uint32_t *>(cqDbVa), 0);
                     *tailAddr = sqTail;             // 生产者私有账面（同核自读可见）
                 }
                 const int64_t tP1 = GetSystemCycle();

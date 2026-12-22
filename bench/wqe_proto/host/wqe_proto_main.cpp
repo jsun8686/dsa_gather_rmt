@@ -51,7 +51,7 @@ struct WpOptions {
     uint64_t recBytes = 1152;
     uint64_t batch = WP_DEFAULT_BATCH;
     uint32_t statusTimeoutSec = 120;
-    uint64_t bellMode = 0;  // 0=MTE3 整窗（现状） 1=标量 posted store 落词（R2 实验）
+    uint64_t bellMode = 0;  // 0=MTE3 窗口 1=标量窗口（均历史负对照）2=经典 st_dev dbVa 门铃（正路）
     std::string kernelImage;
 };
 
@@ -67,7 +67,7 @@ static void Usage(const char *bin)
            "  --records N        record count (default 32768)\n"
            "  --rec-bytes N      bytes per record (default 1152, must be multiple of 8)\n"
            "  --batch N          WQE batch size (default 256)\n"
-           "  --bell-mode N      doorbell: 0=MTE3 window copy, 1=scalar posted stores (default 0)\n"
+           "  --bell-mode N      doorbell: 0=MTE3 window, 1=scalar window, 2=classic st_dev dbVa (default 0)\n"
            "  --status-timeout S channel ready wait timeout (default 120s)\n"
            "  --kernel-image PATH fatbin path (default <exe_dir>/wqe_proto_kernel.o)\n",
            bin, WP_DEFAULT_OOB_PORT, WP_DEFAULT_HCOMM_PORT);

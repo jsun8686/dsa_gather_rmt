@@ -20,10 +20,10 @@ build/poc/wqe_proto --role server --device 0
 # client 节点：
 build/poc/wqe_proto --role client --peer-ip <server_ip> --device 1
 
-# 门铃模式实验（R2 取证）：mode 0 = MTE3 整窗拷贝（现状）；mode 1 = 标量 posted store
-#   落词序镜像 lib ring_batch_dwqe（载荷词先、word0 最后 + dsb）。先跑 mode 0 拿回读
-#   证据（ring/window 冷读 MATCH = MTE3 落地、纯触发问题），再跑 mode 1 测标量触发。
-build/poc/wqe_proto --role client --peer-ip <server_ip> --device 1 --bell-mode 1
+# 门铃模式（R2 取证）：mode 0 = MTE3 窗口 / mode 1 = 标量窗口（均历史负对照——窗口是 SIMT
+#   补偿路径，经典引擎的观察点是 dbVa 寄存器）；mode 2 = 经典 st_dev(newHead → dbVa) 门铃
+#   （asccomm_aiv_urma.h:693 commit_impl 同款）——mode 2 为正路。
+build/poc/wqe_proto --role client --peer-ip <server_ip> --device 1 --bell-mode 2
 ```
 
 ## P1 专测风险与判决签名
