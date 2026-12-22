@@ -152,33 +152,38 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         st(0) = WP_STAGE_ENTERED;
         WpFlushStatus(st, stGm);
 
-        // ── 通道几何解析（标量 GM 读，resolve_post 同源）──
-        __gm__ WpChannelEntity *ent = reinterpret_cast<__gm__ WpChannelEntity *>(channel);
-        __gm__ WpSqContext *sqCtx = reinterpret_cast<__gm__ WpSqContext *>(ent->sqContextAddr);
-        __gm__ WpCqContext *cqCtx = reinterpret_cast<__gm__ WpCqContext *>(ent->cqContextAddr);
-        __gm__ WpRegedBufferEntity *rbuf = reinterpret_cast<__gm__ WpRegedBufferEntity *>(ent->remoteBufferAddr);
-        const uint64_t sqVa = sqCtx->ubJfs.sqVa;
-        volatile uint64_t *headAddr = reinterpret_cast<volatile uint64_t *>(sqCtx->ubJfs.headAddr);
-        volatile uint32_t *tailAddr = reinterpret_cast<volatile uint32_t *>(sqCtx->ubJfs.tailAddr);
-        const uint64_t dbVa = sqCtx->ubJfs.dbVa;
-        const uint32_t wqeSize = sqCtx->ubJfs.wqeSize;
-        const uint32_t sqDepth = sqCtx->ubJfs.sqDepth;
-        const uint32_t tpId = sqCtx->ubJfs.tpID;
+        // ── 通道几何解析（换用库类型 + 库自身字段路径——Wp 镜像的 bufferInfo 多套一层
+        //    type 使 rma 联合体整体偏移 +8，tokenId 读 0（mode 3 回读实测库值 0x010bb
+        //    vs 我们 0——字位级根因）；E3 同款库路径逐条照抄 inner_def.h:194-318 ──
+        __gm__ asc::ChannelEntity *ent = reinterpret_cast<__gm__ asc::ChannelEntity *>(channel);
+        __gm__ asc::SqContext *sqCtx =
+            reinterpret_cast<__gm__ asc::SqContext *>(reinterpret_cast<uintptr_t>(ent->sqContextAddr));
+        __gm__ asc::CqContext *cqCtx =
+            reinterpret_cast<__gm__ asc::CqContext *>(reinterpret_cast<uintptr_t>(ent->cqContextAddr));
+        __gm__ asc::RegedBufferEntity *rbuf =
+            reinterpret_cast<__gm__ asc::RegedBufferEntity *>(reinterpret_cast<uintptr_t>(ent->remoteBufferAddr));
+        const uint64_t sqVa = sqCtx->contextInfo.ubJfs.sqVa;
+        volatile uint64_t *headAddr = reinterpret_cast<volatile uint64_t *>(sqCtx->contextInfo.ubJfs.headAddr);
+        volatile uint32_t *tailAddr = reinterpret_cast<volatile uint32_t *>(sqCtx->contextInfo.ubJfs.tailAddr);
+        const uint64_t dbVa = sqCtx->contextInfo.ubJfs.dbVa;
+        const uint32_t wqeSize = sqCtx->contextInfo.ubJfs.wqeSize;
+        const uint32_t sqDepth = sqCtx->contextInfo.ubJfs.sqDepth;
+        const uint32_t tpId = sqCtx->contextInfo.ubJfs.tpID;
         // remoteEID 逐字节装配（__gm__ 指针不可 reinterpret_cast 为普通指针——地址空间类型
         // 系统约束；16 次标量字节读为初始化期一次性开销）
         uint64_t eidL = 0;
         uint64_t eidH = 0;
         for (uint32_t b = 0; b < 8U; ++b) {
-            eidL |= static_cast<uint64_t>(sqCtx->ubJfs.remoteEID[b]) << (8U * b);
-            eidH |= static_cast<uint64_t>(sqCtx->ubJfs.remoteEID[8U + b]) << (8U * b);
+            eidL |= static_cast<uint64_t>(sqCtx->contextInfo.ubJfs.remoteEID[b]) << (8U * b);
+            eidH |= static_cast<uint64_t>(sqCtx->contextInfo.ubJfs.remoteEID[8U + b]) << (8U * b);
         }
-        const uint64_t cqVa = cqCtx->ubJfc.scqVa;
-        const uint64_t cqDbVa = cqCtx->ubJfc.dbVa;  // CQ 门铃寄存器（MMIO 族——st_dev 直写）
-        volatile uint32_t *cqTailAddr = reinterpret_cast<volatile uint32_t *>(cqCtx->ubJfc.tailAddr);
-        const uint32_t cqeSize = cqCtx->ubJfc.cqeSize;
-        const uint32_t cqDepth = cqCtx->ubJfc.cqDepth;
-        const uint32_t remoteTokenId = rbuf->bufferInfo.u.rma.protectionInfo.memInfo.ub.tokenId;
-        const uint32_t remoteTokenValue = rbuf->bufferInfo.u.rma.protectionInfo.memInfo.ub.tokenValue;
+        const uint64_t cqVa = cqCtx->contextInfo.ubJfc.scqVa;
+        const uint64_t cqDbVa = cqCtx->contextInfo.ubJfc.dbVa;  // CQ 门铃寄存器（MMIO 族——st_dev 直写）
+        volatile uint32_t *cqTailAddr = reinterpret_cast<volatile uint32_t *>(cqCtx->contextInfo.ubJfc.tailAddr);
+        const uint32_t cqeSize = cqCtx->contextInfo.ubJfc.cqeSize;
+        const uint32_t cqDepth = cqCtx->contextInfo.ubJfc.cqDepth;
+        const uint32_t remoteTokenId = rbuf->bufferInfo.rma.protectionInfo.memInfo.ub.tokenId;
+        const uint32_t remoteTokenValue = rbuf->bufferInfo.rma.protectionInfo.memInfo.ub.tokenValue;
         const uint64_t window = dbVa - WP_DWQE_DB_OFFSET;
 
         st(1) = sqDepth;
@@ -322,9 +327,10 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
                     const uint64_t rec = base + i;
                     const uint32_t cur = head0 + i;
                     const uint64_t owner = ((cur & sqDepth) == 0U) ? 1ULL : 0ULL;
-                    wqe(i * 8U + 0U) = (static_cast<uint64_t>(cur + 1U) & 0xFFFFU) | (WP_WQE_CQE_BIT << 16U) |
-                                        (1ULL << 28U) | (1ULL << 29U) | (owner << 31U) |
-                                        (static_cast<uint64_t>(WP_OP_READ) << 40U);
+                    // word0 镜像库 ring 形态：bb_idx 不写（引擎从门铃值学 head——E3 回读
+                    // 实测库 w0 低 16 位=0）；flag=0x2d（库默认 READ 配置实测值）
+                    wqe(i * 8U + 0U) = (static_cast<uint64_t>(WP_WQE_FLAG) << 16U) | (1ULL << 28U) | (1ULL << 29U) |
+                                        (owner << 31U) | (static_cast<uint64_t>(WP_OP_READ) << 40U);
                     wqe(i * 8U + 1U) = word1Reg;
                     wqe(i * 8U + 2U) = eidL;
                     wqe(i * 8U + 3U) = eidH;
@@ -341,7 +347,7 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
                     const uint32_t len1 = static_cast<uint32_t>(recBytes / 2U);
                     const uint32_t len2 = static_cast<uint32_t>(recBytes - len1);
                     const uint64_t dst = localBase + rec * recBytes;
-                    win(0) = (static_cast<uint64_t>(cur + 2U) & 0xFFFFU) | (WP_WQE_CQE_BIT << 16U) | (1ULL << 28U) |
+                    win(0) = (static_cast<uint64_t>(WP_WQE_FLAG) << 16U) | (1ULL << 28U) |
                              (1ULL << 29U) | (owner << 31U) | (static_cast<uint64_t>(WP_OP_READ) << 40U);
                     win(1) = word1Bnd;
                     win(2) = eidL;

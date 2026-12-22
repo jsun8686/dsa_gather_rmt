@@ -29,13 +29,15 @@ constexpr uint32_t WP_DWQE_DB_OFFSET = 0x80;   // ASCCOMM_URMA_DWQE_DB_OFFSET（
 constexpr uint32_t WP_SQE_WORDS = 6;           // sizeof(asccomm_urma_sqe_ctx)=48B / 8
 constexpr uint32_t WP_SGE_WORDS = 2;           // sizeof(asccomm_urma_sge_ctx)=16B / 8
 constexpr uint32_t WP_BB_WORDS = 8;
-constexpr uint64_t WP_WQE_CQE_BIT = 1ULL << 5;          // flag 段内 bit5（odr|fence<<3|se<<4|cqe<<5|inline<<6），
-                                                        // 用法 (WP_WQE_CQE_BIT<<16) → word0 bit21——勿与 word0 级
-                                                        // 掩码 ASCCOMM_SIMT_WQE_CQE_BIT(1<<21) 混淆（P1 首跑 501 教训）
+constexpr uint32_t WP_WQE_FLAG = 0x2D;               // odr=5|fence=1|cqe=1（E3 回读实测的库默认 READ 配置；
+                                                        // 用法 (WP_WQE_FLAG<<16)；位图=odr(0-2)|fence<<3|se<<4|cqe<<5|inline<<6）
 constexpr uint32_t WP_OP_READ = 6;             // asccomm_urma_op_code::READ
 constexpr uint32_t WP_OP_NOP = 0x11;           // asccomm_urma_op_code::NOP
 
-// ── 通道几何结构（asccomm_inner_def.h / asccomm_simt_inner_def.h 布局镜像）──
+// ── 通道几何结构镜像（已退役——内核 resolve 已换用库类型 asc::ChannelEntity/SqContext/
+//    CqContext/RegedBufferEntity（asccomm/asccomm.h）。下列 Wp 结构保留仅作 host 侧
+//    历史参照：其 bufferInfo 多套一层 type 使 rma 联合体偏移 +8 → tokenId 读 0
+//    （E3 回读实测库值 0x010bb vs 镜像 0——勿再用于内核侧读取！）──
 // CommAbiHeader（asccomm_inner_def.h:133-138）
 struct WpAbiHeader {
     uint32_t version;

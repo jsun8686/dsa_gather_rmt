@@ -562,9 +562,9 @@ int main(int argc, char **argv)
                                (unsigned long long)status[35]);
                         const uint64_t owner =
                             ((static_cast<uint64_t>(lastHead0) & sqDepth) == 0ULL) ? 1ULL : 0ULL;
-                        const uint64_t expRingW0H = (static_cast<uint64_t>(lastHead0 + 1U) & 0xFFFFU) |
-                                                    (WP_WQE_CQE_BIT << 16U) | (1ULL << 28U) | (1ULL << 29U) |
-                                                    (owner << 31U) | (static_cast<uint64_t>(WP_OP_READ) << 40U);
+                        const uint64_t expRingW0H = (static_cast<uint64_t>(WP_WQE_FLAG) << 16U) | (1ULL << 28U) |
+                                                    (1ULL << 29U) | (owner << 31U) |
+                                                    (static_cast<uint64_t>(WP_OP_READ) << 40U);
                         printf("[wp] readback match: ring w0 %s (kernel-exp 0x%016llx host-exp 0x%016llx) | "
                                "window w0 %s (exp 0x%016llx)\n",
                                (status[32] == expRingW0K) ? "MATCH" : "MISS", (unsigned long long)expRingW0K,
