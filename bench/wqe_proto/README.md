@@ -19,6 +19,11 @@ source /usr/local/Ascend/cann/set_env.sh
 build/poc/wqe_proto --role server --device 0
 # client 节点：
 build/poc/wqe_proto --role client --peer-ip <server_ip> --device 1
+
+# 门铃模式实验（R2 取证）：mode 0 = MTE3 整窗拷贝（现状）；mode 1 = 标量 posted store
+#   落词序镜像 lib ring_batch_dwqe（载荷词先、word0 最后 + dsb）。先跑 mode 0 拿回读
+#   证据（ring/window 冷读 MATCH = MTE3 落地、纯触发问题），再跑 mode 1 测标量触发。
+build/poc/wqe_proto --role client --peer-ip <server_ip> --device 1 --bell-mode 1
 ```
 
 ## P1 专测风险与判决签名

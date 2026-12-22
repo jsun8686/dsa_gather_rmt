@@ -140,6 +140,9 @@ static_assert(sizeof(WpChannelEntity) == 96, "WpChannelEntity 布局锚定 ascco
 //  [20] cqVa(scqVa)  [21] headAddr  [22] sqTailAddr  [23] cqDb  [24] cqTailAddr
 //  [25] 末次 headVal  [26] 末次 cqConsume  [27] 末次批 head0（环起始 BB）
 //  [28] 末次边界 WQE word0（窗口期望值） [29] 末次 nReg  [30/31] 预留
+//  ── 回读页（word 32 起，内核冷读判 MTE3/标量写落地；host D2H 对内部 VA 无效）──
+//  [32] 回读环首 WQE w0  [33] w1  [34] 回读窗口 w0  [35] w1  [36] 环首 w0 期望（内核侧）
+//  [37] bellMode  [38/39] 预留
 constexpr uint64_t WP_STAGE_ENTERED = 0xE1;
 constexpr uint64_t WP_STATUS_FAIL_BASE = 0x1000;
 constexpr uint64_t WP_STATUS_MAGIC = 0x57504550524F21FFULL;

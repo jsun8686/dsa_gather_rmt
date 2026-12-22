@@ -102,7 +102,7 @@ inline __aicore__ void WpFlushStatus(LocalTensor<uint64_t> &st, GlobalTensor<uin
 {
     SetFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
     WaitFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
-    DataCopy(stGm, st, 32);  // 状态页 + 取证页整 256B
+    DataCopy(stGm, st, 64);  // 状态页 + 取证页 + 回读页整 512B
     SetFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
     WaitFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
 }
@@ -120,19 +120,19 @@ inline __aicore__ void WpKernelEpilogue()
 
 extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t localBase, uint64_t remoteBase,
                                                 uint64_t recBytes, uint64_t nRecords, uint64_t statusAddr,
-                                                uint64_t batchSize)
+                                                uint64_t batchSize, uint64_t bellMode)
 {
     if (GetBlockIdx() == 0) {
         int32_t ret = 0;
         if (channel == 0 || recBytes == 0 || recBytes > 0xFFFFFFFFULL || nRecords == 0 || statusAddr == 0 ||
-            batchSize == 0 || batchSize > 4096) {
+            batchSize == 0 || batchSize > 4096 || bellMode > 1) {
             ret = 101;  // 参数非法
         }
 
         // ── 管线与缓冲 ──
         TPipe pipe;
         TBuf<TPosition::VECOUT> stBuf;
-        pipe.InitBuffer(stBuf, 256);  // 状态页 128B + 取证页 128B
+        pipe.InitBuffer(stBuf, 512);  // 状态页 128B + 取证页 128B + 回读页 128B（word 32..39）
         LocalTensor<uint64_t> st = stBuf.Get<uint64_t>();
         TBuf<TPosition::VECCALC> batchBuf;
         pipe.InitBuffer(batchBuf, 4096 * 8);
@@ -142,8 +142,8 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         LocalTensor<uint64_t> win = winBuf.Get<uint64_t>();
 
         GlobalTensor<uint64_t> stGm;
-        stGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(statusAddr), 32);
-        for (uint32_t i = 0; i < 32; ++i) {
+        stGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(statusAddr), 64);
+        for (uint32_t i = 0; i < 64; ++i) {
             st(i) = 0;
         }
         st(13) = WP_STATUS_MAGIC;
@@ -201,12 +201,17 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         uint64_t doneBatches = 0;
         uint32_t sqTail = *tailAddr;
         uint32_t cqConsume = *cqTailAddr;
-        // 取证现场（末次批）：host 据此 D2H dump SQ 环/窗口/CQE 三区域
+        // 取证现场（末次批）：host 据此判读 + 内核侧回读（MTE3 落地判别）
         uint64_t lastHeadVal = 0;
         uint32_t lastCqConsume = 0;
         uint32_t lastHead0 = 0;
-        uint32_t lastWinW0 = 0;
+        uint64_t lastWinW0 = 0;
         uint32_t lastNReg = 0;
+        uint64_t rbRingW0 = 0;
+        uint64_t rbRingW1 = 0;
+        uint64_t rbWinW0 = 0;
+        uint64_t rbWinW1 = 0;
+        uint64_t expRingW0 = 0;
         const uint32_t sqMask = sqDepth - 1U;
         const uint32_t cqMask = cqDepth - 1U;
         uint64_t forensic = 0;
@@ -294,8 +299,9 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
                     lastHeadVal = headVal;
                     lastCqConsume = cqConsume;
                     lastHead0 = head0;
-                    lastWinW0 = static_cast<uint32_t>(win(0));
+                    lastWinW0 = win(0);
                     lastNReg = nReg;
+                    expRingW0 = wqe(0);  // 环首 WQE word0 期望（内核侧实际构造值）
                 }
                 const int64_t tC1 = GetSystemCycle();
 
@@ -312,10 +318,14 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
                 }
                 const int64_t tS1 = GetSystemCycle();
 
-                // ── S4 门铃：双段窗口拷贝（MTE3 同管有序：载荷段先完成，头域段后落）──
-                //   载荷段 = 窗口字节 [32,128)（eid/token/addr/SGE/零尾）；头域段 = [0,32)（w0-w3）。
-                //   引擎见头域即开始消费——w0-w1 最后落地保证其余 14 词已在窗口中。
-                {
+                // ── S4 门铃 ──
+                //   mode 0（MTE3）：双段窗口拷贝（同管有序：载荷段先完成，头域段后落）。
+                //     载荷段 = 窗口字节 [32,128)（eid/token/addr/SGE/零尾）；头域段 = [0,32)（w0-w3）。
+                //     引擎见头域即开始消费——w0-w1 最后落地保证其余 14 词已在窗口中。
+                //   mode 1（scalar posted store）：镜像 lib ring_batch_dwqe 的落词序——
+                //     载荷词 w15..w2 先、word1 次、word0 最后 + dsb 全栅栏（R2 实验路：窗口疑
+                //     MMIO 孔径，DMA 与 posted store 是两条硬件路径）。SQ 环仍走 MTE3。
+                if (bellMode == 0U) {
                     GlobalTensor<uint64_t> winPgm;
                     winPgm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(window + 32U), 12U);
                     GlobalTensor<uint64_t> winHgm;
@@ -328,8 +338,28 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
                     DataCopy(winHgm, win[0], 4U);
                     SetFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
                     WaitFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
+                } else {
+                    volatile uint64_t *winPgm = reinterpret_cast<volatile uint64_t *>(window);
+                    for (int32_t w = 15; w >= 2; --w) {
+                        winPgm[w] = win(static_cast<uint32_t>(w));
+                    }
+                    winPgm[1] = win(1);
+                    winPgm[0] = win(0);  // 头域 word0 最后落——引擎触发点
+                    dsb(mem_dsb_t::DSB_ALL);
                 }
                 const int64_t tB1 = GetSystemCycle();
+
+                // ── 取证回读（判 MTE3/标量写落地）：首读该区域必失 DCache → 直读真值 ──
+                //   注意 mode 1 的窗口回读可能命中自身 store 的 DCache 行（自证一致），
+                //   其判读以 CQE 结果为准；mode 0 的两处回读均为冷读（真值）。
+                {
+                    volatile uint64_t *rbRing = reinterpret_cast<volatile uint64_t *>(sqVa + wqeSize * (head0 & sqMask));
+                    rbRingW0 = rbRing[0];
+                    rbRingW1 = rbRing[1];
+                    volatile uint64_t *rbWin = reinterpret_cast<volatile uint64_t *>(window);
+                    rbWinW0 = rbWin[0];
+                    rbWinW1 = rbWin[1];
+                }
 
                 // ── S5 回收：消费本批 chunk 个 CQE，返还信用 ──
                 for (uint32_t c = 0; c < chunk && ret == 0; ++c) {
@@ -380,10 +410,19 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         st(25) = lastHeadVal;
         st(26) = static_cast<uint64_t>(lastCqConsume);
         st(27) = static_cast<uint64_t>(lastHead0);
-        st(28) = static_cast<uint64_t>(lastWinW0);
+        st(28) = lastWinW0;
         st(29) = static_cast<uint64_t>(lastNReg);
         st(30) = 0;
         st(31) = 0;
+        // ── 回读页（word 32 起）：MTE3/标量写落地判别 ──
+        st(32) = rbRingW0;
+        st(33) = rbRingW1;
+        st(34) = rbWinW0;
+        st(35) = rbWinW1;
+        st(36) = expRingW0;  // 环首 WQE word0 期望（内核侧实际构造值）
+        st(37) = bellMode;
+        st(38) = 0;
+        st(39) = 0;
         WpFlushStatus(st, stGm);
     }
     WpKernelEpilogue();

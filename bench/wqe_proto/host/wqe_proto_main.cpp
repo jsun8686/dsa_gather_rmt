@@ -51,6 +51,7 @@ struct WpOptions {
     uint64_t recBytes = 1152;
     uint64_t batch = WP_DEFAULT_BATCH;
     uint32_t statusTimeoutSec = 120;
+    uint64_t bellMode = 0;  // 0=MTE3 整窗（现状） 1=标量 posted store 落词（R2 实验）
     std::string kernelImage;
 };
 
@@ -66,6 +67,7 @@ static void Usage(const char *bin)
            "  --records N        record count (default 32768)\n"
            "  --rec-bytes N      bytes per record (default 1152, must be multiple of 8)\n"
            "  --batch N          WQE batch size (default 256)\n"
+           "  --bell-mode N      doorbell: 0=MTE3 window copy, 1=scalar posted stores (default 0)\n"
            "  --status-timeout S channel ready wait timeout (default 120s)\n"
            "  --kernel-image PATH fatbin path (default <exe_dir>/wqe_proto_kernel.o)\n",
            bin, WP_DEFAULT_OOB_PORT, WP_DEFAULT_HCOMM_PORT);
@@ -102,6 +104,8 @@ static bool ParseArgs(int argc, char **argv, WpOptions &opt)
             opt.recBytes = strtoull(next().c_str(), nullptr, 0);
         } else if (k == "--batch") {
             opt.batch = strtoull(next().c_str(), nullptr, 0);
+        } else if (k == "--bell-mode") {
+            opt.bellMode = strtoull(next().c_str(), nullptr, 0);
         } else if (k == "--status-timeout") {
             opt.statusTimeoutSec = static_cast<uint32_t>(atoi(next().c_str()));
         } else if (k == "--kernel-image") {
@@ -495,12 +499,12 @@ int main(int argc, char **argv)
             rc = 1;
         }
         void *statusBuf = nullptr;
-        if (rc == 0 && api.aclrtMalloc(&statusBuf, 256, 0) != 0) {
+        if (rc == 0 && api.aclrtMalloc(&statusBuf, 512, 0) != 0) {
             printf("[wp][ERROR] status alloc failed\n");
             rc = 1;
         }
         if (rc == 0) {
-            (void)api.aclrtMemset(statusBuf, 256, 0, 256);
+            (void)api.aclrtMemset(statusBuf, 512, 0, 512);
             (void)api.aclrtMemset(devBuf, bufBytes, 0, bufBytes);
             void *stream = nullptr;
             (void)api.aclrtCreateStream(&stream);
@@ -512,6 +516,7 @@ int main(int argc, char **argv)
             kargs[4] = opt.records;
             kargs[5] = reinterpret_cast<uint64_t>(statusBuf);
             kargs[6] = opt.batch;
+            kargs[7] = opt.bellMode;
             const int64_t t0 = time(nullptr);
             const int32_t lr = WpLaunch(api, func, stream, kargs, sizeof(kargs));
             if (lr != 0) {
@@ -522,8 +527,8 @@ int main(int argc, char **argv)
                 rc = 1;
             } else {
                 const double wallSec = difftime(time(nullptr), t0);
-                uint64_t status[32] = {0};
-                (void)api.aclrtMemcpy(status, 256, statusBuf, 256, 2 /*D2H*/);
+                uint64_t status[64] = {0};
+                (void)api.aclrtMemcpy(status, 512, statusBuf, 512, 2 /*D2H*/);
                 if (status[13] != WP_STATUS_MAGIC) {
                     printf("[wp][ERROR] status magic mismatch: 0x%llx（状态页未写回？）\n",
                            (unsigned long long)status[13]);
@@ -543,47 +548,30 @@ int main(int argc, char **argv)
                         printf("[wp] forensic addrs: head=0x%llx sqTail=0x%llx cqDb=0x%llx cqTail=0x%llx\n",
                                (unsigned long long)status[21], (unsigned long long)status[22],
                                (unsigned long long)status[23], (unsigned long long)status[24]);
-                        printf("[wp] forensic last: headVal=0x%llx cqConsume=%u head0=%u winW0=0x%llx nReg=%u\n",
+                        printf("[wp] forensic last: headVal=0x%llx cqConsume=%u head0=%u winW0=0x%016llx nReg=%u\n",
                                (unsigned long long)status[25], static_cast<uint32_t>(status[26]),
                                static_cast<uint32_t>(status[27]), (unsigned long long)status[28],
                                static_cast<uint32_t>(status[29]));
-                        // ── 三区域 D2H dump：判定 MTE3 落地与否 ──
-                        auto dumpRegion = [&](const char *tag, uint64_t dev, uint32_t bytes, uint64_t &first) {
-                            uint64_t buf[16] = {0};
-                            const uint32_t n = (bytes / 8U > 16U) ? 16U : (bytes / 8U);
-                            const int32_t mr =
-                                api.aclrtMemcpy(buf, n * 8U, reinterpret_cast<void *>(dev), n * 8U, 2 /*D2H*/);
-                            first = buf[0];
-                            printf("[wp] dump[%s] @0x%llx (%uB) memcpy ret=%d\n", tag, (unsigned long long)dev,
-                                   n * 8U, mr);
-                            for (uint32_t w = 0; w < n; ++w) {
-                                printf("[wp]   +0x%02x: 0x%016llx\n", w * 8U, (unsigned long long)buf[w]);
-                            }
-                            return mr;
-                        };
+                        // ── 内核侧回读判读（host D2H 对设备内部 VA 无效——207000 教训，回读由内核完成）──
                         const uint32_t lastHead0 = static_cast<uint32_t>(status[27]);
-                        const uint32_t lastCq = static_cast<uint32_t>(status[26]);
-                        uint64_t gotRingW0 = 0;
-                        uint64_t gotWinW0 = 0;
-                        uint64_t gotCqeW0 = 0;
-                        const uint32_t ringSlot = (sqDepth != 0U) ? (lastHead0 & (sqDepth - 1U)) : 0U;
-                        const uint32_t cqeSlot = (cqDepth != 0U) ? (lastCq & (cqDepth - 1U)) : 0U;
-                        (void)dumpRegion("SQ ring slot", status[17] + wqeSize * ringSlot, 64, gotRingW0);
-                        (void)dumpRegion("doorbell window", status[18], 128, gotWinW0);
-                        (void)dumpRegion("CQE slot", status[20] + cqeSize * cqeSlot, 32, gotCqeW0);
-                        // 期望值对比（窗口 w0 = 取证 [28]；环首 WQE w0 = 常规公式）
                         const uint64_t expWinW0 = status[28];
+                        const uint64_t expRingW0K = status[36];
+                        printf("[wp] readback (bell-mode=%llu): ring w0=0x%016llx w1=0x%016llx | window w0=0x%016llx w1=0x%016llx\n",
+                               (unsigned long long)status[37], (unsigned long long)status[32],
+                               (unsigned long long)status[33], (unsigned long long)status[34],
+                               (unsigned long long)status[35]);
                         const uint64_t owner =
                             ((static_cast<uint64_t>(lastHead0) & sqDepth) == 0ULL) ? 1ULL : 0ULL;
-                        const uint64_t expRingW0 = (static_cast<uint64_t>(lastHead0 + 1U) & 0xFFFFU) |
-                                                   (WP_WQE_CQE_BIT << 16U) | (1ULL << 28U) | (1ULL << 29U) |
-                                                   (owner << 31U) | (static_cast<uint64_t>(WP_OP_READ) << 40U);
-                        printf("[wp] forensic match: ring w0 %s (exp 0x%016llx) | window w0 %s (exp 0x%016llx)\n",
-                               (gotRingW0 == expRingW0) ? "MATCH" : "MISS",
-                               (unsigned long long)expRingW0, (gotWinW0 == expWinW0) ? "MATCH" : "MISS",
+                        const uint64_t expRingW0H = (static_cast<uint64_t>(lastHead0 + 1U) & 0xFFFFU) |
+                                                    (WP_WQE_CQE_BIT << 16U) | (1ULL << 28U) | (1ULL << 29U) |
+                                                    (owner << 31U) | (static_cast<uint64_t>(WP_OP_READ) << 40U);
+                        printf("[wp] readback match: ring w0 %s (kernel-exp 0x%016llx host-exp 0x%016llx) | "
+                               "window w0 %s (exp 0x%016llx)\n",
+                               (status[32] == expRingW0K) ? "MATCH" : "MISS", (unsigned long long)expRingW0K,
+                               (unsigned long long)expRingW0H, (status[34] == expWinW0) ? "MATCH" : "MISS",
                                (unsigned long long)expWinW0);
-                        printf("[wp] forensic cqe: w0=0x%016llx (0=处女槽，引擎未产出)\n",
-                               (unsigned long long)gotCqeW0);
+                        printf("[wp] readback note: mode 0 两处均为冷读真值（判 MTE3 落地）；mode 1 窗口回读"
+                               "可能自证一致（以 CQE 判读为准）\n");
                     } else {
                         printf("[wp][WARN] forensic magic mismatch: 0x%llx（取证页未写回？）\n",
                                (unsigned long long)status[16]);
