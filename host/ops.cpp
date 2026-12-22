@@ -7,6 +7,7 @@
 
 #include "ops.h"
 
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -78,8 +79,8 @@ void GatherSubmit(uint64_t residentKv, uint64_t residentBlockTable, uint64_t hos
     args.hostBlkNum = hostBlkNum;
     args.residentBlkNum = residentBlkNum;
     // ctx 预置（07 形态）：核间无关参数写入 workspace 头部（各核共享），VF 直读。
-    // 可见性与表张量预置同源（host DMA 写 → lane 读，scatter/07 实证）；同步拷贝
-    // 保证先于 launch 就位；图模式下于捕获期执行一次，回放读同一份持久内容。
+    // 可见性与表张量预置同源（host DMA 写 → lane 读，scatter/07 实证）；拷贝先于
+    // launch 就位，图捕获依赖下方指纹短路（同内容跳过，见注释）。
     uint32_t bsShift = 0;
     while ((1ULL << bsShift) < static_cast<uint64_t>(blockSize)) {
         ++bsShift;
@@ -102,7 +103,19 @@ void GatherSubmit(uint64_t residentKv, uint64_t residentBlockTable, uint64_t hos
     ctx.resTblW = residentTableWidth;
     ctx.hostBlkNum = hostBlkNum;
     ctx.resBlkNum = residentBlkNum;
-    CopyH2D(workspace, &ctx, sizeof(ctx));
+    // ctx 指纹短路：同内容重复提交（eager repeat/图捕获）跳过 H2D——同步拷贝不可被
+    // 图捕获，捕获期提交必须命中短路。契约：图捕获前须有同内容 eager 提交（本仓
+    // 测试流程 warmup 先行天然满足；冷捕获将得到显式报错而非静默错）。
+    // 内容变更/换 workspace（含首提）即时重写；进程级缓存（GIL 单线程语义）。
+    static SimtGatherCtx s_lastCtx{};
+    static uint64_t s_lastWs = 0;
+    static bool s_valid = false;
+    if (!s_valid || s_lastWs != workspace || memcmp(&s_lastCtx, &ctx, sizeof(ctx)) != 0) {
+        CopyH2D(workspace, &ctx, sizeof(ctx));
+        s_lastCtx = ctx;
+        s_lastWs = workspace;
+        s_valid = true;
+    }
     LaunchKernel(KernelId::GATHER, &args, sizeof(args), blockDim, stream);
 }
 
