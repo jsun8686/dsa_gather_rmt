@@ -183,7 +183,7 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaScatterRmtVf(
 
 }  // namespace
 
-extern "C" __global__ __vector__ void dsa_scatter_rmt(uint64_t srcKv, uint64_t srcBlkList,
+extern "C" __global__ __vector__ __attribute__((aiv)) void dsa_scatter_rmt(uint64_t srcKv, uint64_t srcBlkList,
                                                        uint64_t dstBlkList, uint64_t rmtMultiChannels,
                                                        uint64_t rmtChannelIdx, uint64_t rmtKvAddr,
                                                        uint64_t status, uint32_t blkCnt, uint32_t blockSize,

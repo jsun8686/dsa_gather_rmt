@@ -279,7 +279,7 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
 
 }  // namespace
 
-extern "C" __global__ __vector__ void dsa_gather_rmt(
+extern "C" __global__ __vector__ __attribute__((aiv)) void dsa_gather_rmt(
     uint64_t residentKv, uint64_t residentBlockTable, uint64_t hostBlockTable,
     uint64_t requestPoolIndices, uint64_t topkTokenPositions, uint64_t residentSlots, uint64_t missMask,
     uint64_t rmtMultiChannels, uint64_t rmtChannelIdx, uint64_t rmtKvAddr, uint64_t statusGm,
