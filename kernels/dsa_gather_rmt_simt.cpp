@@ -12,9 +12,11 @@
  *   准备段：lane 各扫本核 pair 区间的连续子块——计数遍（mask）→ rank0 前缀 →
  *   解析遍（查表 + 三层校验，非法/未命中静默跳过，语义与直读路径一致）把命中
  *   完整解析为 {src, dst, pairIdx<<32|len} 写进 GM 工作清单；
- *   轮次段：每 lane 每轮恰一条 read_nbi（组批集体提交：rank0 规划 SQ 区间、
- *   各 lane 并行写自己的 WQE 槽位、一次 batch_commit 发布；队满先提交已成长次、
- *   rank0 drain 释放后整组重试）。尾轮以重复末条目补齐（幂等重读，计数不含）。
+ *   轮次段（滚动流水，旧版提交纪律的组宽放大）：每 lane 每轮恰一条 read_nbi →
+ *   立即组批发布（每轮一次 batch_commit，引擎持续有粮）；在途达界护（4096）由
+ *   rank0 单 lane drain、全员 sync 停等（停等期引擎消化在途）；收尾一次 drain；
+ *   队满兜底：rank0 drain 释放后整组重试一次。尾轮以重复末条目补齐（幂等重读，
+ *   计数不含）。
  *
  * ctx 生产者 = host（07 形态：提交时预置 workspace 头部 workspace+0，各核共享，
  * VF 直读；入口不写 GM——"入口 scalar store → VF lane 读"无管线先例，实测
@@ -45,6 +47,9 @@ namespace {
 
 constexpr uint32_t DSA_SIMT_LANES = 1024;         // 组宽（微基准实测：1024 lane 整链 23.3ns/请求，128 lane 46.8）
 constexpr uint64_t DSA_SIMT_PAIR_CHUNK = 32768;   // 每 chunk pair 上限（=清单容量）
+constexpr uint32_t DSA_SIMT_DRAIN_LIMIT = 4096;   // 在途界护：已提交未 drain 的 WQE 数（提交速率 34.7M/s >
+                                                  // 引擎消化，界护只为防饿死断流与 SQ/CQ 溢出；旧版纪律 512
+                                                  // 的组宽放大版，4096+1024 < jetty sqDepth 8192 留余量）
 constexpr uint64_t DSA_SIMT_CTX_BYTES = 256;      // slice 头部保留区（core0=共享 ctx；核 1+ 为对齐垫片）
 constexpr uint64_t DSA_SIMT_ENTRY_BYTES = 24;     // 清单条目 {src, dst, pairLen}
 // 每核 slice 字节数（python 侧 workspace 分配口径与此一致）
@@ -115,8 +120,9 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
 
     asc::simt::asccomm<> ac;
     uint64_t errCode = 0;
-    uint64_t copied = 0;  // rank0 累计：真实命中记录数（不含补齐）
-    uint64_t posted = 0;  // rank0 累计：已发布 WQE 数（含补齐，决定收尾 drain）
+    uint64_t copied = 0;   // rank0 累计：真实命中记录数（不含补齐）
+    uint64_t posted = 0;   // rank0 累计：已发布 WQE 数（含补齐，决定收尾 drain）
+    uint32_t committed = 0;  // 已提交未 drain 的在途 WQE 数（各 lane 本地同构计数，跨 chunk 累计）
     int32_t initStatus = ac.init(nullptr, 0);
     if (initStatus != 0) {
         if (rank == 0) {
@@ -175,9 +181,10 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
             }
             group.sync();
 
-            // 轮次段：尾轮以重复末条目补齐（幂等重读同一 src→dst）
+            // 轮次段（滚动流水，旧版提交纪律的组宽放大）：每轮发布一次，引擎持续有粮；
+            // 在途达界护由 rank0 drain、全员停等（停等期引擎消化在途）。尾轮以重复末条目
+            // 补齐（幂等重读，计数不含）。
             const uint32_t total = (hits + DSA_SIMT_LANES - 1) / DSA_SIMT_LANES * DSA_SIMT_LANES;
-            bool pending = false;
             bool failed = false;
             for (uint32_t base = 0; base < total && !failed; base += DSA_SIMT_LANES) {
                 const uint32_t idx = base + rank;
@@ -187,16 +194,9 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                 const uint64_t ePairLen = list[ci].pairLen;
                 int32_t st = ac.read_nbi(batch, reinterpret_cast<__gm__ void *>(eDst),
                                           reinterpret_cast<__gm__ void *>(eSrc), ePairLen & 0xFFFFFFFFULL, group);
-                if (st != 0 && pending) {
-                    // 队满：先提交已成长次，rank0 drain 释放 SQ 后整组重试一次
-                    const int32_t cs = ac.batch_commit(batch, group);
-                    if (cs != 0) {
-                        if (rank == 0) {
-                            errState[0] = 0x400 + (static_cast<uint64_t>(static_cast<uint32_t>(cs)) & 0xFFFFFF);
-                        }
-                        failed = true;
-                        break;
-                    }
+                if (st != 0) {
+                    // 队满兜底（界护收紧后不应触发）：前轮均已发布且失败轮零追加（组一致），
+                    // rank0 drain 释放 SQ 后整组重试一次
                     if (rank == 0) {
                         errState[1] = static_cast<uint64_t>(static_cast<int64_t>(ac.drain(batch)));
                     }
@@ -209,6 +209,7 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                         failed = true;
                         break;
                     }
+                    committed = 0;
                     st = ac.read_nbi(batch, reinterpret_cast<__gm__ void *>(eDst),
                                      reinterpret_cast<__gm__ void *>(eSrc), ePairLen & 0xFFFFFFFFULL, group);
                 }
@@ -220,15 +221,32 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                     failed = true;
                     break;
                 }
-                pending = true;
-            }
-            if (!failed && pending) {
+                // 每轮立即发布（滚动门铃；提交速率 34.7M/s 远超引擎消化，发布侧永不积压）
                 const int32_t cs = ac.batch_commit(batch, group);
                 if (cs != 0) {
                     if (rank == 0) {
                         errState[0] = 0x400 + (static_cast<uint64_t>(static_cast<uint32_t>(cs)) & 0xFFFFFF);
                     }
                     failed = true;
+                    break;
+                }
+                committed += DSA_SIMT_LANES;
+                if (committed >= DSA_SIMT_DRAIN_LIMIT) {
+                    // 在途界护：rank0 单 lane drain（契约：单 lane 且全体发帖已返回），
+                    // 其余 lane 停等——停等期引擎消化在途，CQE 堆积随之有界
+                    if (rank == 0) {
+                        errState[1] = static_cast<uint64_t>(static_cast<int64_t>(ac.drain(batch)));
+                    }
+                    group.sync();
+                    const int32_t ds = static_cast<int32_t>(static_cast<int64_t>(errState[1]));
+                    if (ds != 0) {
+                        if (rank == 0) {
+                            errState[0] = 0x500 + (static_cast<uint64_t>(static_cast<uint32_t>(ds)) & 0xFFFFFF);
+                        }
+                        failed = true;
+                        break;
+                    }
+                    committed = 0;
                 }
             }
             if (!failed && rank == 0) {
