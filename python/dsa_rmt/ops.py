@@ -23,18 +23,20 @@ import dsa_rmt_ext._dsa_rmt as _dsa_rmt
 
 _STATUS_POOL_SLOTS = 48  # 每 device 池化槽数（64B/槽；block_dim 单次全占池深）
 
-# gather 解析工作区（SIMT 组批，定容逐 chunk 复用；口径与内核 DSA_SIMT_* 同源）
+# gather 解析工作区（SIMT 波次结构；口径与 common/dsa_rmt_types.h DSA_SIMT_* 同源）
 _WS_CTX_BYTES = 256        # slice 头部 ctx 区
-_WS_PAIR_CHUNK = 32768     # 每 chunk pair 上限（=清单容量）
-_WS_ENTRY_BYTES = 24       # 清单条目 {src, dst, pairLen}
-_WS_SLICE_BYTES = _WS_CTX_BYTES + _WS_PAIR_CHUNK * _WS_ENTRY_BYTES  # 786944B/核
+_WS_ENTRY_BYTES = 24       # 清单条目 {dst, blkOff, pairLen}
+_WS_WAVE_SLOTS = 32        # 每波块数（= 波次子组宽 warp）
+_WS_RING_WAVES = 2         # staging 环半区数
+_WS_LIST_CAP = 262144      # 清单条目上限（超此值多 chunk，池按 chunk 重拉——契约注记）
 
 _DTYPES = {torch.float16, torch.bfloat16, torch.int8}  # 单记录单 dtype
 
 # status 槽池：device index -> [base_addr, cursor]；图外首次分配后地址终身固定
 _STATUS_POOL = {}
 
-# gather 工作区池：(device index, block_dim) -> base_addr；图外首次分配后地址终身固定
+# gather 工作区池：(device index, block_dim) -> [base_addr, total_bytes]；
+# 按 pair 数与整块字节数动态定容，需求增长时重分配（地址变更由 ctx 指纹机制覆盖）
 _WORKSPACE_POOL = {}
 
 
@@ -51,12 +53,18 @@ def _acquire_status(device, block_dim):
     return addr
 
 
-def _acquire_workspace(device, block_dim):
-    """gather 工作区（定容 block_dim × 786944B；图捕获安全：首跑已图外分配）."""
+def _acquire_workspace(device, block_dim, pairs, block_bytes):
+    """gather 工作区（slice = ctx + 清单 + staging 环，按需增长；图捕获安全：
+    捕获期需求与 warmup 一致，命中既有分配零拷贝）。返回 (基址, slice 字节数)。"""
     key = (device.index if device.index is not None else torch.npu.current_device(), block_dim)
-    if key not in _WORKSPACE_POOL:
-        _WORKSPACE_POOL[key] = _dsa_rmt.alloc_workspace(_WS_SLICE_BYTES * block_dim)
-    return _WORKSPACE_POOL[key]
+    slice_bytes = _WS_CTX_BYTES + min(pairs, _WS_LIST_CAP) * _WS_ENTRY_BYTES + \
+        _WS_RING_WAVES * _WS_WAVE_SLOTS * block_bytes
+    total_bytes = slice_bytes * block_dim
+    pool = _WORKSPACE_POOL.get(key)
+    if pool is None or pool[1] < total_bytes:
+        pool = [_dsa_rmt.alloc_workspace(total_bytes), total_bytes]
+        _WORKSPACE_POOL[key] = pool
+    return pool[0], pool[1] // block_dim
 
 
 class DsaRmtOpStatus(NamedTuple):
@@ -144,13 +152,15 @@ def npu_dsa_gather_rmt_submit(resident_kv, resident_block_table, host_block_tabl
         rmt_mc_list, rmt_mc_index, rmt_kv_addr)
     bd = int(rmt_mc_list.shape[0])
     st = _acquire_status(resident_kv.device, bd)
-    ws = _acquire_workspace(resident_kv.device, bd)
+    pairs = nreq * int(topk_token_positions.shape[1])
+    block_bytes = bs * kv_dim * kv_elem
+    ws, ws_slice = _acquire_workspace(resident_kv.device, bd, pairs, block_bytes)
     stream = torch.npu.current_stream().npu_stream
     _dsa_rmt.gather_submit(
         resident_kv.data_ptr(), resident_block_table.data_ptr(), host_block_table.data_ptr(),
         request_pool_indices.data_ptr(), topk_token_positions.data_ptr(), resident_slots.data_ptr(),
         miss_mask.data_ptr(), rmt_mc_list.data_ptr(), rmt_mc_index.data_ptr(), rmt_kv_addr.data_ptr(),
-        st, ws, nreq, topk_token_positions.shape[1], bs, kv_dim, kv_elem,
+        st, ws, ws_slice, nreq, topk_token_positions.shape[1], bs, kv_dim, kv_elem,
         host_block_table.shape[0], host_block_table.shape[1], resident_block_table.shape[1],
         host_blk, res_blk, stream, bd)
     return DsaRmtOpStatus(st, bd)

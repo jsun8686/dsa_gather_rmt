@@ -456,15 +456,15 @@ uint64_t OpsPeekStatus(uint64_t statusAddr)
 void OpsGatherSubmit(uint64_t residentKv, uint64_t residentBlockTable, uint64_t hostBlockTable,
                      uint64_t requestPoolIndices, uint64_t topkTokenPositions, uint64_t residentSlots,
                      uint64_t missMask, uint64_t rmtMultiChannels, uint64_t rmtChannelIdx, uint64_t rmtKvAddr,
-                     uint64_t status, uint64_t workspace, uint32_t numRequests, uint32_t queryCount,
-                     uint32_t blockSize, uint32_t kvDim, uint32_t kvElemSize, uint32_t hostPoolCapacity,
-                     uint32_t hostTableWidth, uint32_t residentTableWidth, uint32_t hostBlkNum,
-                     uint32_t residentBlkNum, uint64_t stream, uint32_t blockDim)
+                     uint64_t status, uint64_t workspace, uint64_t workspaceBytes, uint32_t numRequests,
+                     uint32_t queryCount, uint32_t blockSize, uint32_t kvDim, uint32_t kvElemSize,
+                     uint32_t hostPoolCapacity, uint32_t hostTableWidth, uint32_t residentTableWidth,
+                     uint32_t hostBlkNum, uint32_t residentBlkNum, uint64_t stream, uint32_t blockDim)
 {
     dsa_rmt::GatherSubmit(residentKv, residentBlockTable, hostBlockTable, requestPoolIndices,
                           topkTokenPositions, residentSlots, missMask, rmtMultiChannels, rmtChannelIdx,
-                          rmtKvAddr, status, workspace, numRequests, queryCount, blockSize, kvDim, kvElemSize,
-                          hostPoolCapacity, hostTableWidth, residentTableWidth, hostBlkNum,
+                          rmtKvAddr, status, workspace, workspaceBytes, numRequests, queryCount, blockSize,
+                          kvDim, kvElemSize, hostPoolCapacity, hostTableWidth, residentTableWidth, hostBlkNum,
                           residentBlkNum, stream, blockDim);
 }
 
@@ -500,8 +500,8 @@ PYBIND11_MODULE(_dsa_rmt, m)
            py::arg("resident_block_table"), py::arg("host_block_table"), py::arg("request_pool_indices"),
            py::arg("topk_token_positions"), py::arg("resident_slots"), py::arg("miss_mask"),
            py::arg("rmt_mc_list"), py::arg("rmt_mc_index"), py::arg("rmt_kv_addr"),
-           py::arg("status"), py::arg("workspace"), py::arg("num_requests"), py::arg("query_count"),
-           py::arg("block_size"), py::arg("kv_dim"), py::arg("kv_elem_size"),
+           py::arg("status"), py::arg("workspace"), py::arg("workspace_bytes"), py::arg("num_requests"),
+           py::arg("query_count"), py::arg("block_size"), py::arg("kv_dim"), py::arg("kv_elem_size"),
            py::arg("host_pool_capacity"), py::arg("host_table_width"), py::arg("resident_table_width"),
            py::arg("host_blk_num"), py::arg("resident_blk_num"), py::arg("stream") = 0,
            py::arg("block_dim") = 1);

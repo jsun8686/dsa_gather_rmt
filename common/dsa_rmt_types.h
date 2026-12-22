@@ -14,9 +14,8 @@
  *   word1   = 搬运作数（gather=record 数 / scatter=行数），终态后有效。
  *
  * 错误码分段：0x1xx=块表项非法（scatter；[16:24]=1 源侧/2 目标侧）、
- * 0x2xx=WQE 追加（[16:24]=通信库返回码）、0x4xx=batch_commit、
- * 0x5xx=drain（[16:24]=通信库返回码）。SIMT 组批失败为组一致，
- * 0x2xx 低位 pair/块序归因为该轮 rank0 条目。
+ * 0x2xx=WQE 追加（[16:24]=通信库返回码；gather 低位=波内块序）、0x4xx=batch_commit、
+ * 0x5xx=drain（[16:24]=通信库返回码）。SIMT 组批失败为组一致。
  */
 
 #ifndef DSA_RMT_TYPES_H
@@ -50,9 +49,8 @@ struct DsaScatterRmtArgs {
 // ── dsa_gather_rmt（批量读）：miss 记录回源，表驱动单记录（rope 融入 kv buffer）──
 // miss_mask 唯一闸门 + pool_entry 两跳源寻址 + slot 一跳目标寻址
 // + 三层校验（索引非负/逻辑块不越表宽/物理块不越池）。
-// SIMT 组批执行：workspace 为解析工作区（GM，逐 chunk 复用），定容口径
-// DSA_GATHER_WS_SLICE_BYTES = 256 + 32768*24 = 786944 字节/核
-//（python 端按 blockDim × 786944 分配；kernels/dsa_gather_rmt_simt.cpp 同源）。
+// SIMT 块拉取执行：workspace 为解析工作区（GM），布局口径见上方
+// DSA_SIMT_* 常量（python 端按 pair 数与整块字节数定容分配）。
 struct DsaGatherRmtArgs {
     uint64_t residentKv;         // [P_dst, BS, 1, kvDim] 目标 KV 物理块池（原地写，rope 融入）
     uint64_t residentBlockTable; // [numReq, W_dst] int32 batch 行→目标物理块
@@ -79,6 +77,15 @@ struct DsaGatherRmtArgs {
     uint32_t reserved;
 };
 
+// ── dsa_gather_rmt SIMT 波次布局常量（python/host/kernel 三端一致） ──────
+// workspace slice = ctx 区 + 清单（listEntries × 24B）+ staging 环（2 半区 × 32 槽
+// × 整块字节）；python 按 pair 数与整块字节数定容分配（按需增长重分配，ctx
+// 指纹机制处理地址变更）。多 chunk（pair 数超清单上限）时池按 chunk 重拉。
+constexpr uint64_t DSA_SIMT_CTX_BYTES = 256;        // slice 头部 ctx 区（core0 共享）
+constexpr uint64_t DSA_SIMT_LIST_ENTRY_BYTES = 24;  // 清单条目 {dst, blkOff, pairLen}
+constexpr uint32_t DSA_SIMT_WAVE_SLOTS = 32;        // 每波块数（= 波次子组宽 warp）
+constexpr uint32_t DSA_SIMT_RING_WAVES = 2;         // staging 环半区数（串行用 1 备 1，重叠预留）
+
 // ── dsa_gather_rmt SIMT ctx（07 形态：host 预置 GM 结构体，VF 直读）──────
 // 提交时由 host 写入 workspace 头部（workspace+0，各核共享，≤256B 区）。
 // 仅收核间无关字段（表指针 + 几何标量，与表张量预置同源同可见性：
@@ -96,12 +103,13 @@ struct SimtGatherCtx {
     uint64_t residentKv;      // 本端目标物理块池基址
     uint64_t kvRecBytes;      // 单记录字节
     uint64_t queryCount;      // 每请求槽位宽
+    uint64_t listEntries;     // 工作清单条目容量（=每 chunk pair 上限；由 workspace 尺寸推导）
     uint32_t bsShift;         // blockSize 移位几何（host 层校验 2 的幂）
     uint32_t bsMask;
     uint32_t hostPoolCap;     // 池行数
     uint32_t hostTblW;        // 源页表宽
     uint32_t resTblW;         // 目标页表宽
-    uint32_t hostBlkNum;      // 源物理块数
+    uint32_t hostBlkNum;      // 源物理块数（=块波次总数）
     uint32_t resBlkNum;       // 目标物理块数
     uint32_t reserved;        // 8B 对齐补齐
 };
