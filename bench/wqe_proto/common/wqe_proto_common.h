@@ -29,7 +29,9 @@ constexpr uint32_t WP_DWQE_DB_OFFSET = 0x80;   // ASCCOMM_URMA_DWQE_DB_OFFSET（
 constexpr uint32_t WP_SQE_WORDS = 6;           // sizeof(asccomm_urma_sqe_ctx)=48B / 8
 constexpr uint32_t WP_SGE_WORDS = 2;           // sizeof(asccomm_urma_sge_ctx)=16B / 8
 constexpr uint32_t WP_BB_WORDS = 8;
-constexpr uint64_t WP_WQE_CQE_BIT = 1ULL << 21;   // flag 段 bit5 = cqe（word0 bit21）
+constexpr uint64_t WP_WQE_CQE_BIT = 1ULL << 5;          // flag 段内 bit5（odr|fence<<3|se<<4|cqe<<5|inline<<6），
+                                                        // 用法 (WP_WQE_CQE_BIT<<16) → word0 bit21——勿与 word0 级
+                                                        // 掩码 ASCCOMM_SIMT_WQE_CQE_BIT(1<<21) 混淆（P1 首跑 501 教训）
 constexpr uint32_t WP_OP_READ = 6;             // asccomm_urma_op_code::READ
 constexpr uint32_t WP_OP_NOP = 0x11;           // asccomm_urma_op_code::NOP
 
@@ -126,16 +128,22 @@ static_assert(sizeof(WpChannelEntity) == 96, "WpChannelEntity 布局锚定 ascco
 // ── kernel 参数（7 个拍平标量 + 尾槽 = 8 槽）──
 // wqe_proto(channel, localBase, remoteBase, recBytes, nRecords, statusAddr, batchSize)
 
-// ── 状态页 128B（16 × u64，MTE3 整页写回——PoC 纪律）──
-//  [0]  0xE1=已进入 / 0=完成 / 0x1000+ret=失败（0x1xx=参数 0x2xx=预留 0x3xx=出货
-//       0x4xx=门铃 0x5xx=CQ 轮询超时 0x6xx=CQE 状态错 0x7xx=计数异常）
-//  [1]  sqDepth  [2] cqDepth  [3] wqeSize | cqeSize<<16 | dbAlign<<28 | cqDbMode<<29
+// ── 状态页 256B（32 × u64，MTE3 整页写回——PoC 纪律）──
+//  [0]  0xE1=已进入 / 0=完成 / 0x1000+ret=失败（101=参数 102=几何 103=环深 201=预留
+//       耗尽 501=CQ 轮询超时 601=CQE 状态错 701=计数异常）
+//  [1]  sqDepth  [2] cqDepth  [3] wqeSize | cqeSize<<16
 //  [4]  cConstr  [5] cShip  [6] cBell  [7] cPoll  [8] cLoop（稳态周期累计）
 //  [9]  nRecords  [10] 完成批数  [11] postedCqe 累计  [12] sq_tail 终值
 //  [13] 0x57504550524F21FF 魔数  [14] 首错现场 word  [15] 预留
+//  ── 取证页（word 16 起，失败/末次现场；host 据此 D2H dump 三区域）──
+//  [16] 0x464F52454E315150 取证魔数  [17] sqVa  [18] window(dbVa-0x80)  [19] dbVa
+//  [20] cqVa(scqVa)  [21] headAddr  [22] sqTailAddr  [23] cqDb  [24] cqTailAddr
+//  [25] 末次 headVal  [26] 末次 cqConsume  [27] 末次批 head0（环起始 BB）
+//  [28] 末次边界 WQE word0（窗口期望值） [29] 末次 nReg  [30/31] 预留
 constexpr uint64_t WP_STAGE_ENTERED = 0xE1;
 constexpr uint64_t WP_STATUS_FAIL_BASE = 0x1000;
 constexpr uint64_t WP_STATUS_MAGIC = 0x57504550524F21FFULL;
+constexpr uint64_t WP_FORENSIC_MAGIC = 0x464F52454E315150ULL;
 
 constexpr uint32_t WP_MAX_CQ_RETRY = 100000000U;  // CQE 等待重试上限（~1GHz，约 100ms/条）
 constexpr uint32_t WP_DEFAULT_BATCH = 256;

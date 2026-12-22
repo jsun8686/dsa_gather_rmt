@@ -102,7 +102,7 @@ inline __aicore__ void WpFlushStatus(LocalTensor<uint64_t> &st, GlobalTensor<uin
 {
     SetFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
     WaitFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
-    DataCopy(stGm, st, 16);
+    DataCopy(stGm, st, 32);  // 状态页 + 取证页整 256B
     SetFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
     WaitFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
 }
@@ -132,7 +132,7 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         // ── 管线与缓冲 ──
         TPipe pipe;
         TBuf<TPosition::VECOUT> stBuf;
-        pipe.InitBuffer(stBuf, 128);
+        pipe.InitBuffer(stBuf, 256);  // 状态页 128B + 取证页 128B
         LocalTensor<uint64_t> st = stBuf.Get<uint64_t>();
         TBuf<TPosition::VECCALC> batchBuf;
         pipe.InitBuffer(batchBuf, 4096 * 8);
@@ -142,8 +142,8 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         LocalTensor<uint64_t> win = winBuf.Get<uint64_t>();
 
         GlobalTensor<uint64_t> stGm;
-        stGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(statusAddr), 16);
-        for (uint32_t i = 0; i < 16; ++i) {
+        stGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(statusAddr), 32);
+        for (uint32_t i = 0; i < 32; ++i) {
             st(i) = 0;
         }
         st(13) = WP_STATUS_MAGIC;
@@ -201,6 +201,12 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         uint64_t doneBatches = 0;
         uint32_t sqTail = *tailAddr;
         uint32_t cqConsume = *cqTailAddr;
+        // 取证现场（末次批）：host 据此 D2H dump SQ 环/窗口/CQE 三区域
+        uint64_t lastHeadVal = 0;
+        uint32_t lastCqConsume = 0;
+        uint32_t lastHead0 = 0;
+        uint32_t lastWinW0 = 0;
+        uint32_t lastNReg = 0;
         const uint32_t sqMask = sqDepth - 1U;
         const uint32_t cqMask = cqDepth - 1U;
         uint64_t forensic = 0;
@@ -284,6 +290,12 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
                     for (uint32_t w = 10U; w < 16U; ++w) {
                         win(w) = 0;
                     }
+                    // 取证现场：本批 head0 / 边界 word0 / nReg / head 状态
+                    lastHeadVal = headVal;
+                    lastCqConsume = cqConsume;
+                    lastHead0 = head0;
+                    lastWinW0 = static_cast<uint32_t>(win(0));
+                    lastNReg = nReg;
                 }
                 const int64_t tC1 = GetSystemCycle();
 
@@ -355,6 +367,23 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         st(12) = static_cast<uint64_t>(sqTail);
         st(14) = forensic;
         st(15) = 0;
+        // ── 取证页（word 16 起）：六地址 + 末次批现场，host 据此 D2H dump ──
+        st(16) = WP_FORENSIC_MAGIC;
+        st(17) = sqVa;
+        st(18) = window;
+        st(19) = dbVa;
+        st(20) = cqVa;
+        st(21) = sqCtx->ubJfs.headAddr;
+        st(22) = sqCtx->ubJfs.tailAddr;
+        st(23) = cqCtx->ubJfc.dbVa;
+        st(24) = cqCtx->ubJfc.tailAddr;
+        st(25) = lastHeadVal;
+        st(26) = static_cast<uint64_t>(lastCqConsume);
+        st(27) = static_cast<uint64_t>(lastHead0);
+        st(28) = static_cast<uint64_t>(lastWinW0);
+        st(29) = static_cast<uint64_t>(lastNReg);
+        st(30) = 0;
+        st(31) = 0;
         WpFlushStatus(st, stGm);
     }
     WpKernelEpilogue();

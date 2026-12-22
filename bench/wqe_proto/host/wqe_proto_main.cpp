@@ -495,12 +495,12 @@ int main(int argc, char **argv)
             rc = 1;
         }
         void *statusBuf = nullptr;
-        if (rc == 0 && api.aclrtMalloc(&statusBuf, 128, 0) != 0) {
+        if (rc == 0 && api.aclrtMalloc(&statusBuf, 256, 0) != 0) {
             printf("[wp][ERROR] status alloc failed\n");
             rc = 1;
         }
         if (rc == 0) {
-            (void)api.aclrtMemset(statusBuf, 128, 0, 128);
+            (void)api.aclrtMemset(statusBuf, 256, 0, 256);
             (void)api.aclrtMemset(devBuf, bufBytes, 0, bufBytes);
             void *stream = nullptr;
             (void)api.aclrtCreateStream(&stream);
@@ -522,44 +522,98 @@ int main(int argc, char **argv)
                 rc = 1;
             } else {
                 const double wallSec = difftime(time(nullptr), t0);
-                uint64_t status[16] = {0};
-                (void)api.aclrtMemcpy(status, 128, statusBuf, 128, 2 /*D2H*/);
+                uint64_t status[32] = {0};
+                (void)api.aclrtMemcpy(status, 256, statusBuf, 256, 2 /*D2H*/);
                 if (status[13] != WP_STATUS_MAGIC) {
                     printf("[wp][ERROR] status magic mismatch: 0x%llx（状态页未写回？）\n",
                            (unsigned long long)status[13]);
                     rc = 1;
-                } else if (status[0] != 0) {
-                    printf("[wp][ERROR] kernel failed: status=0x%llx forensic=0x%llx\n",
-                           (unsigned long long)status[0], (unsigned long long)status[14]);
-                    rc = 1;
                 } else {
-                    // 几何（终于拿到通道几何实测——阶段 0 遥测随手完成）
+                    // ── 几何 + 取证：无条件打印（失败路径更需要）──
                     const uint32_t sqDepth = static_cast<uint32_t>(status[1]);
                     const uint32_t cqDepth = static_cast<uint32_t>(status[2]);
                     const uint32_t wqeSize = static_cast<uint32_t>(status[3] & 0xFFFFU);
                     const uint32_t cqeSize = static_cast<uint32_t>((status[3] >> 16U) & 0xFFFFU);
-                    const double denom = static_cast<double>(opt.records);
-                    auto nsPer = [&](uint64_t cyc) { return static_cast<double>(cyc) / denom; };
                     printf("[wp] geometry: sqDepth=%u cqDepth=%u wqeSize=%u cqeSize=%u batch=%llu\n", sqDepth,
                            cqDepth, wqeSize, cqeSize, (unsigned long long)opt.batch);
-                    printf("[wp] phases ns/rec: constr=%.1f ship=%.1f bell=%.1f poll=%.1f | loop=%.1f\n",
-                           nsPer(status[4]), nsPer(status[5]), nsPer(status[6]), nsPer(status[7]),
-                           nsPer(status[8]));
-                    const double rate = opt.records / nsPer(status[8]) / 1000.0;  // k rec/s → M/s
-                    printf("[wp] rate = %.2f M rec/s（wall %.0fs, batches=%llu, cqes=%llu, sqTail=%u）\n", rate,
-                           wallSec, (unsigned long long)status[10], (unsigned long long)status[11],
-                           static_cast<uint32_t>(status[12]));
-                    // 数据校验
-                    size_t badIdx = 0;
-                    const int chk = CheckBuffer(api, devBuf, bufBytes, badIdx);
-                    if (chk != 0) {
-                        printf("[wp] verify: %s（首错字 %zu）\n", (chk == 1) ? "FAIL" : "ERROR", badIdx);
+                    if (status[16] == WP_FORENSIC_MAGIC) {
+                        printf("[wp] forensic addrs: sqVa=0x%llx win=0x%llx dbVa=0x%llx cqVa=0x%llx\n",
+                               (unsigned long long)status[17], (unsigned long long)status[18],
+                               (unsigned long long)status[19], (unsigned long long)status[20]);
+                        printf("[wp] forensic addrs: head=0x%llx sqTail=0x%llx cqDb=0x%llx cqTail=0x%llx\n",
+                               (unsigned long long)status[21], (unsigned long long)status[22],
+                               (unsigned long long)status[23], (unsigned long long)status[24]);
+                        printf("[wp] forensic last: headVal=0x%llx cqConsume=%u head0=%u winW0=0x%llx nReg=%u\n",
+                               (unsigned long long)status[25], static_cast<uint32_t>(status[26]),
+                               static_cast<uint32_t>(status[27]), (unsigned long long)status[28],
+                               static_cast<uint32_t>(status[29]));
+                        // ── 三区域 D2H dump：判定 MTE3 落地与否 ──
+                        auto dumpRegion = [&](const char *tag, uint64_t dev, uint32_t bytes, uint64_t &first) {
+                            uint64_t buf[16] = {0};
+                            const uint32_t n = (bytes / 8U > 16U) ? 16U : (bytes / 8U);
+                            const int32_t mr =
+                                api.aclrtMemcpy(buf, n * 8U, reinterpret_cast<void *>(dev), n * 8U, 2 /*D2H*/);
+                            first = buf[0];
+                            printf("[wp] dump[%s] @0x%llx (%uB) memcpy ret=%d\n", tag, (unsigned long long)dev,
+                                   n * 8U, mr);
+                            for (uint32_t w = 0; w < n; ++w) {
+                                printf("[wp]   +0x%02x: 0x%016llx\n", w * 8U, (unsigned long long)buf[w]);
+                            }
+                            return mr;
+                        };
+                        const uint32_t lastHead0 = static_cast<uint32_t>(status[27]);
+                        const uint32_t lastCq = static_cast<uint32_t>(status[26]);
+                        uint64_t gotRingW0 = 0;
+                        uint64_t gotWinW0 = 0;
+                        uint64_t gotCqeW0 = 0;
+                        const uint32_t ringSlot = (sqDepth != 0U) ? (lastHead0 & (sqDepth - 1U)) : 0U;
+                        const uint32_t cqeSlot = (cqDepth != 0U) ? (lastCq & (cqDepth - 1U)) : 0U;
+                        (void)dumpRegion("SQ ring slot", status[17] + wqeSize * ringSlot, 64, gotRingW0);
+                        (void)dumpRegion("doorbell window", status[18], 128, gotWinW0);
+                        (void)dumpRegion("CQE slot", status[20] + cqeSize * cqeSlot, 32, gotCqeW0);
+                        // 期望值对比（窗口 w0 = 取证 [28]；环首 WQE w0 = 常规公式）
+                        const uint64_t expWinW0 = status[28];
+                        const uint64_t owner =
+                            ((static_cast<uint64_t>(lastHead0) & sqDepth) == 0ULL) ? 1ULL : 0ULL;
+                        const uint64_t expRingW0 = (static_cast<uint64_t>(lastHead0 + 1U) & 0xFFFFU) |
+                                                   (WP_WQE_CQE_BIT << 16U) | (1ULL << 28U) | (1ULL << 29U) |
+                                                   (owner << 31U) | (static_cast<uint64_t>(WP_OP_READ) << 40U);
+                        printf("[wp] forensic match: ring w0 %s (exp 0x%016llx) | window w0 %s (exp 0x%016llx)\n",
+                               (gotRingW0 == expRingW0) ? "MATCH" : "MISS",
+                               (unsigned long long)expRingW0, (gotWinW0 == expWinW0) ? "MATCH" : "MISS",
+                               (unsigned long long)expWinW0);
+                        printf("[wp] forensic cqe: w0=0x%016llx (0=处女槽，引擎未产出)\n",
+                               (unsigned long long)gotCqeW0);
+                    } else {
+                        printf("[wp][WARN] forensic magic mismatch: 0x%llx（取证页未写回？）\n",
+                               (unsigned long long)status[16]);
+                    }
+                    if (status[0] != 0) {
+                        printf("[wp][ERROR] kernel failed: status=0x%llx forensic=0x%llx\n",
+                               (unsigned long long)status[0], (unsigned long long)status[14]);
                         rc = 1;
                     } else {
-                        printf("[wp] verify: PASS（%llu 字全对）\n", (unsigned long long)(bufBytes / 8));
+                        const double denom = static_cast<double>(opt.records);
+                        auto nsPer = [&](uint64_t cyc) { return static_cast<double>(cyc) / denom; };
+                        printf("[wp] phases ns/rec: constr=%.1f ship=%.1f bell=%.1f poll=%.1f | loop=%.1f\n",
+                               nsPer(status[4]), nsPer(status[5]), nsPer(status[6]), nsPer(status[7]),
+                               nsPer(status[8]));
+                        const double rate = opt.records / nsPer(status[8]) / 1000.0;  // k rec/s → M/s
+                        printf("[wp] rate = %.2f M rec/s（wall %.0fs, batches=%llu, cqes=%llu, sqTail=%u）\n", rate,
+                               wallSec, (unsigned long long)status[10], (unsigned long long)status[11],
+                               static_cast<uint32_t>(status[12]));
+                        // 数据校验
+                        size_t badIdx = 0;
+                        const int chk = CheckBuffer(api, devBuf, bufBytes, badIdx);
+                        if (chk != 0) {
+                            printf("[wp] verify: %s（首错字 %zu）\n", (chk == 1) ? "FAIL" : "ERROR", badIdx);
+                            rc = 1;
+                        } else {
+                            printf("[wp] verify: PASS（%llu 字全对）\n", (unsigned long long)(bufBytes / 8));
+                        }
+                        printf("[wp] P1 VERDICT: %s（rate=%.2f M/s %s 15.2M/s 门槛）\n",
+                               (rc == 0 && rate >= 15.2) ? "PASS" : "FAIL", rate, (rate >= 15.2) ? ">=" : "<");
                     }
-                    printf("[wp] P1 VERDICT: %s（rate=%.2f M/s %s 15.2M/s 门槛）\n",
-                           (rc == 0 && rate >= 15.2) ? "PASS" : "FAIL", rate, (rate >= 15.2) ? ">=" : "<");
                 }
             }
             (void)api.aclrtDestroyStream(stream);
