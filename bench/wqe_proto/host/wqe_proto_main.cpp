@@ -51,7 +51,7 @@ struct WpOptions {
     uint64_t recBytes = 1152;
     uint64_t batch = WP_DEFAULT_BATCH;
     uint32_t statusTimeoutSec = 120;
-    uint64_t bellMode = 0;  // 0=MTE3 窗口 1=标量窗口（均历史负对照）2=经典 st_dev dbVa 门铃（正路）
+    uint64_t bellMode = 0;  // 0/1=窗口历史负对照 2=经典 st_dev 门铃+asc_copy(E1) 3=E3 库对照(Hcomm API)
     std::string kernelImage;
 };
 
@@ -67,7 +67,7 @@ static void Usage(const char *bin)
            "  --records N        record count (default 32768)\n"
            "  --rec-bytes N      bytes per record (default 1152, must be multiple of 8)\n"
            "  --batch N          WQE batch size (default 256)\n"
-           "  --bell-mode N      doorbell: 0=MTE3 window, 1=scalar window, 2=classic st_dev dbVa (default 0)\n"
+           "  --bell-mode N      doorbell: 0=MTE3 window, 1=scalar window, 2=st_dev+asc_copy, 3=E3 lib control\n"
            "  --status-timeout S channel ready wait timeout (default 120s)\n"
            "  --kernel-image PATH fatbin path (default <exe_dir>/wqe_proto_kernel.o)\n",
            bin, WP_DEFAULT_OOB_PORT, WP_DEFAULT_HCOMM_PORT);
@@ -571,7 +571,7 @@ int main(int argc, char **argv)
                                (unsigned long long)expRingW0H, (status[34] == expWinW0) ? "MATCH" : "MISS",
                                (unsigned long long)expWinW0);
                         printf("[wp] readback note: mode 0 两处均为冷读真值（判 MTE3 落地）；mode 1 窗口回读"
-                               "可能自证一致（以 CQE 判读为准）\n");
+                               "可能自证一致（以 CQE 判读为准）；mode 3 回读 = 库写 WQE（与手搓期望逐词 diff）\n");
                     } else {
                         printf("[wp][WARN] forensic magic mismatch: 0x%llx（取证页未写回？）\n",
                                (unsigned long long)status[16]);

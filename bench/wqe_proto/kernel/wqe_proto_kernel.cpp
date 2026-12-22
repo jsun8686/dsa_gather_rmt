@@ -24,6 +24,8 @@
  */
 
 #include "kernel_operator.h"
+#include "adv_api/hcomm/hcomm.h"                    // E3 库对照：AscendC::Hcomm 设备侧 API（PoC 同源）
+#include "c_api/vector_datamove/vector_datamove.h"  // E1：asc_copy_ub2gm_align / asc_store_l2_cache_mode
 
 #include "wqe_proto_common.h"
 
@@ -125,8 +127,8 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
     if (GetBlockIdx() == 0) {
         int32_t ret = 0;
         if (channel == 0 || recBytes == 0 || recBytes > 0xFFFFFFFFULL || nRecords == 0 || statusAddr == 0 ||
-            batchSize == 0 || batchSize > 512 || bellMode > 2) {
-            ret = 101;  // 参数非法（batch 上限 = UB 批缓冲容量：512×64B + 边界余量）
+            batchSize == 0 || batchSize > 512 || bellMode > 3) {
+            ret = 101;  // 参数非法（batch 上限 = UB 批缓冲容量；mode 3 = E3 库对照）
         }
 
         // ── 管线与缓冲 ──
@@ -216,7 +218,65 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         const uint32_t cqMask = cqDepth - 1U;
         uint64_t forensic = 0;
 
-        if (ret == 0) {
+        if (ret == 0 && bellMode == 3U) {
+            // ── E3 库对照（PoC PocTransferImpl 同源）：AscendC::Hcomm API 走完整提交/回收
+            //    链路——Init(512B VECOUT) → 分块 ReadNbi<false> 攒 WQE → Commit（库内
+            //    st_dev 门铃+实体账本）→ Drain（库内 CQ 轮询）。判决：
+            //    Drain 成功 = 宿主侧建链无恙，我们手搓三件套有差（用回读的库 WQE 逐词 diff）；
+            //    Drain 超时 = 宿主侧建链问题（内核侧无嫌疑）。
+            const int64_t t0 = GetSystemCycle();
+            TBuf<TPosition::VECOUT> wsBuf;
+            pipe.InitBuffer(wsBuf, WP_HCOMM_WS_SIZE);
+            LocalTensor<uint8_t> ws = wsBuf.Get<uint8_t>();
+            Hcomm<COMM_PROTOCOL_UBC_CTP> hcomm;
+            int32_t hret = hcomm.Init(ws, WP_HCOMM_WS_SIZE);
+            if (hret != 0) {
+                ret = 401;
+                forensic = static_cast<uint64_t>(static_cast<uint32_t>(hret));
+            }
+            uint64_t off = 0;
+            const uint64_t total = nRecords * recBytes;
+            const uint64_t chunkBytes = batchSize * recBytes;
+            while (off < total && ret == 0) {
+                const uint64_t cur = (total - off < chunkBytes) ? (total - off) : chunkBytes;
+                hret = hcomm.template ReadNbi<false>(channel, reinterpret_cast<GM_ADDR>(localBase + off),
+                                                     reinterpret_cast<GM_ADDR>(remoteBase + off), cur);
+                if (hret != 0) {
+                    ret = 402;
+                    forensic = (off & 0xFFFFULL) | (static_cast<uint64_t>(static_cast<uint32_t>(hret)) << 16U);
+                    break;
+                }
+                off += cur;
+                doneBatches += (cur == chunkBytes) ? 1U : 0U;
+            }
+            if (ret == 0) {
+                hret = hcomm.Commit(channel);
+                if (hret != 0) {
+                    ret = 403;
+                    forensic = static_cast<uint64_t>(static_cast<uint32_t>(hret));
+                }
+            }
+            if (ret == 0) {
+                hret = hcomm.Drain(channel);
+                if (hret != 0) {
+                    ret = 404;  // 库自身超时/通道异常——E3 的判决信号
+                    forensic = static_cast<uint64_t>(static_cast<uint32_t>(hret));
+                }
+            }
+            cLoop = GetSystemCycle() - t0;
+            // 库写 WQE 取证：Commit 后冷读环首 2 词（与手搓路径的期望值逐词 diff 的物料）
+            if (ret == 0 || ret == 404) {
+                volatile uint64_t *rbRing = reinterpret_cast<volatile uint64_t *>(sqVa);
+                rbRingW0 = rbRing[0];
+                rbRingW1 = rbRing[1];
+                volatile uint64_t *rbWin = reinterpret_cast<volatile uint64_t *>(window);
+                rbWinW0 = rbWin[0];
+                rbWinW1 = rbWin[1];
+                lastHead0 = 0;
+                lastNReg = 0;
+            }
+            postedCqe = (ret == 0) ? nRecords : 0;
+        } else if (ret == 0) {
             uint64_t headVal = *headAddr;
             for (uint64_t base = 0; base < nRecords && ret == 0;) {
                 const int64_t tLoop0 = GetSystemCycle();
@@ -311,16 +371,28 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
                 }
                 const int64_t tC1 = GetSystemCycle();
 
-                // ── S3 出货：MTE3 整批 → SQ 环（标量 UB → MTE3 需 S_MTE3 硬同步）──
-                //   mode 2 追加边界 WQE 16 词（常规+边界一段拷完，(nReg+2)×64B 对齐）
-                if (nReg > 0U || bellMode == 2U) {
-                    const uint32_t shipWords = nReg * 8U + ((bellMode == 2U) ? 16U : 0U);
-                    GlobalTensor<uint64_t> sqGm;
-                    sqGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(sqVa + wqeSize * (head0 & sqMask)),
-                                          shipWords);
+                // ── S3 出货：整批 → SQ 环 ──
+                //   mode 2（E1 单变量实验）：asc_copy_ub2gm_align + NOTALLOC_CLEAN——lib AIV
+                //     路径同款原语（:752）——写穿/不驻 L2，引擎取指可见。DataCopy 的
+                //     allocate-L2 形态疑为 501 根因（CPU 冷读经 L2 一致故 MATCH，引擎读
+                //     HBM 得零）。栅栏对 = lib sync_action<PIPE_S,PIPE_MTE3>/<PIPE_MTE3,PIPE_S> 镜像。
+                //   mode 0/1：DataCopy（历史负对照保留）。
+                if (bellMode == 2U) {
+                    const uint32_t shipBytes = (nReg * 8U + 16U) * 8U;
                     SetFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
                     WaitFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
-                    DataCopy(sqGm, wqe, shipWords);
+                    asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t *>(sqVa + wqeSize * (head0 & sqMask)),
+                                         reinterpret_cast<__ubuf__ uint8_t *>(wqe.GetPhyAddr()), 1, shipBytes,
+                                         asc_store_l2_cache_mode::NOTALLOC_CLEAN, 0, 0);
+                    SetFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
+                    WaitFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
+                } else if (nReg > 0U) {
+                    GlobalTensor<uint64_t> sqGm;
+                    sqGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(sqVa + wqeSize * (head0 & sqMask)),
+                                          nReg * 8U);
+                    SetFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
+                    WaitFlag<HardEvent::S_MTE3>(EVT_S_MTE3);
+                    DataCopy(sqGm, wqe, nReg * 8U);
                     SetFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
                     WaitFlag<HardEvent::MTE3_S>(EVT_MTE3_S);
                 }

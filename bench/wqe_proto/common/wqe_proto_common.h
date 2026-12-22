@@ -150,5 +150,6 @@ constexpr uint64_t WP_FORENSIC_MAGIC = 0x464F52454E315150ULL;
 
 constexpr uint32_t WP_MAX_CQ_RETRY = 100000000U;  // CQE 等待重试上限（~1GHz，约 100ms/条）
 constexpr uint32_t WP_DEFAULT_BATCH = 256;
+constexpr uint32_t WP_HCOMM_WS_SIZE = 512;        // HCOMM_URMA_TMP_BUF_SIZE（PoC 同款，32B 对齐由 TBuf 保证）
 
 #endif  // WQE_PROTO_COMMON_H

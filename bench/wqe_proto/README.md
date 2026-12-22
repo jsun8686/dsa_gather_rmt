@@ -20,9 +20,12 @@ build/poc/wqe_proto --role server --device 0
 # client 节点：
 build/poc/wqe_proto --role client --peer-ip <server_ip> --device 1
 
-# 门铃模式（R2 取证）：mode 0 = MTE3 窗口 / mode 1 = 标量窗口（均历史负对照——窗口是 SIMT
-#   补偿路径，经典引擎的观察点是 dbVa 寄存器）；mode 2 = 经典 st_dev(newHead → dbVa) 门铃
-#   （asccomm_aiv_urma.h:693 commit_impl 同款）——mode 2 为正路。
+# 门铃模式：0 = MTE3 窗口 / 1 = 标量窗口（历史负对照）；2 = 经典 st_dev 门铃 +
+#   asc_copy NOTALLOC_CLEAN 出货（E1 单变量实验——L2 可见性假说）；3 = E3 库对照
+#   （AscendC::Hcomm API 走完整链路，PoC 实证代码——分流"内核侧 vs 宿主侧"）。
+#   判决：mode 3 Drain 成功 → 宿主无恙、手搓有差（回读库 WQE 逐词 diff）；
+#         mode 3 也超时 → 宿主建链问题。mode 2 出 CQE → L2 假说实锤。
+build/poc/wqe_proto --role client --peer-ip <server_ip> --device 1 --bell-mode 3
 build/poc/wqe_proto --role client --peer-ip <server_ip> --device 1 --bell-mode 2
 ```
 
