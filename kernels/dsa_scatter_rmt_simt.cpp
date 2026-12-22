@@ -5,7 +5,7 @@
  * 内存池目标块（拷贝清单由调用方分配器给定：srcBlkList[i] → dstBlkList[i]，
  * 每块一条 write_nbi）。
  *
- * 执行模型：__global__ __vector__ 入口按核均分块区间，每核 cce::async_invoke 起
+ * 执行模型：__global__ __aicore__ 入口按核均分块区间，每核 cce::async_invoke 起
  * 1024-lane 协作组驱动本核通道（multi_channel_entity 首字段 = channels[0]，
  * 单通道/核；多段路由为后续项）。
  *
@@ -183,7 +183,7 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaScatterRmtVf(
 
 }  // namespace
 
-extern "C" __global__ __vector__ __attribute__((aiv)) void dsa_scatter_rmt(uint64_t srcKv, uint64_t srcBlkList,
+extern "C" __global__ __aicore__ void dsa_scatter_rmt(uint64_t srcKv, uint64_t srcBlkList,
                                                        uint64_t dstBlkList, uint64_t rmtMultiChannels,
                                                        uint64_t rmtChannelIdx, uint64_t rmtKvAddr,
                                                        uint64_t status, uint32_t blkCnt, uint32_t blockSize,

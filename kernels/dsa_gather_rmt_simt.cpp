@@ -4,7 +4,7 @@
  * dsa_gather_rmt：批量回源读（SIMT 单一模型）。按 miss_mask 逐记录从远端内存池
  * 读取 per-token 记录（kv‖rope 拼接单条），URMA 单边读直写本端 resident 物理块池。
  *
- * 执行模型：__global__ __vector__ 入口按核均分 pair（request × query 槽位），
+ * 执行模型：__global__ __aicore__ 入口按核均分 pair（request × query 槽位），
  * 每核 cce::async_invoke 起 1024-lane 协作组驱动本核通道（multi_channel_entity 首字段
  * = channels[0]，单通道/核；多段路由为后续项）。
  *
@@ -279,7 +279,7 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
 
 }  // namespace
 
-extern "C" __global__ __vector__ __attribute__((aiv)) void dsa_gather_rmt(
+extern "C" __global__ __aicore__ void dsa_gather_rmt(
     uint64_t residentKv, uint64_t residentBlockTable, uint64_t hostBlockTable,
     uint64_t requestPoolIndices, uint64_t topkTokenPositions, uint64_t residentSlots, uint64_t missMask,
     uint64_t rmtMultiChannels, uint64_t rmtChannelIdx, uint64_t rmtKvAddr, uint64_t statusGm,
