@@ -24,7 +24,7 @@
  */
 
 #include "kernel_operator.h"
-#include "adv_api/hcomm/hcomm.h"                    // E3 库对照：AscendC::Hcomm 设备侧 API（PoC 同源）
+#include "asccomm/asccomm.h"                       // E3 库对照：asc::asccomm_impl AIV 经典 API（产品内核同源）
 #include "c_api/vector_datamove/vector_datamove.h"  // E1：asc_copy_ub2gm_align / asc_store_l2_cache_mode
 
 #include "wqe_proto_common.h"
@@ -219,17 +219,17 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         uint64_t forensic = 0;
 
         if (ret == 0 && bellMode == 3U) {
-            // ── E3 库对照（PoC PocTransferImpl 同源）：AscendC::Hcomm API 走完整提交/回收
-            //    链路——Init(512B VECOUT) → 分块 ReadNbi<false> 攒 WQE → Commit（库内
-            //    st_dev 门铃+实体账本）→ Drain（库内 CQ 轮询）。判决：
-            //    Drain 成功 = 宿主侧建链无恙，我们手搓三件套有差（用回读的库 WQE 逐词 diff）；
-            //    Drain 超时 = 宿主侧建链问题（内核侧无嫌疑）。
+            // ── E3 库对照：asc::asccomm_impl AIV 经典 API 走完整提交/回收链路——
+            //    init(512B VECOUT) → 分块 read_nbi<false> 攒 WQE → commit（库内
+            //    st_dev 门铃+实体账本+cache_write_through）→ drain（库内 CQ 轮询）。
+            //    判决：drain 成功 = 宿主侧建链无恙，我们手搓三件套有差（用回读的库
+            //    WQE 逐词 diff）；drain 超时 = 宿主侧建链问题（内核侧无嫌疑）。
             const int64_t t0 = GetSystemCycle();
             TBuf<TPosition::VECOUT> wsBuf;
             pipe.InitBuffer(wsBuf, WP_HCOMM_WS_SIZE);
             LocalTensor<uint8_t> ws = wsBuf.Get<uint8_t>();
-            Hcomm<COMM_PROTOCOL_UBC_CTP> hcomm;
-            int32_t hret = hcomm.Init(ws, WP_HCOMM_WS_SIZE);
+            asc::asccomm_impl<asc::COMM_PROTOCOL_UB_CTP> comm;
+            int32_t hret = comm.init(ws, WP_HCOMM_WS_SIZE);
             if (hret != 0) {
                 ret = 401;
                 forensic = static_cast<uint64_t>(static_cast<uint32_t>(hret));
@@ -239,7 +239,7 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
             const uint64_t chunkBytes = batchSize * recBytes;
             while (off < total && ret == 0) {
                 const uint64_t cur = (total - off < chunkBytes) ? (total - off) : chunkBytes;
-                hret = hcomm.template ReadNbi<false>(channel, reinterpret_cast<GM_ADDR>(localBase + off),
+                hret = comm.template read_nbi<false>(channel, reinterpret_cast<GM_ADDR>(localBase + off),
                                                      reinterpret_cast<GM_ADDR>(remoteBase + off), cur);
                 if (hret != 0) {
                     ret = 402;
@@ -250,14 +250,14 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
                 doneBatches += (cur == chunkBytes) ? 1U : 0U;
             }
             if (ret == 0) {
-                hret = hcomm.Commit(channel);
+                hret = comm.commit(channel);
                 if (hret != 0) {
                     ret = 403;
                     forensic = static_cast<uint64_t>(static_cast<uint32_t>(hret));
                 }
             }
             if (ret == 0) {
-                hret = hcomm.Drain(channel);
+                hret = comm.drain(channel);
                 if (hret != 0) {
                     ret = 404;  // 库自身超时/通道异常——E3 的判决信号
                     forensic = static_cast<uint64_t>(static_cast<uint32_t>(hret));

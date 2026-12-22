@@ -23,6 +23,10 @@ if(NOT DEFINED ENV{ASCEND_HOME_PATH})
     message(FATAL_ERROR "ASCEND_HOME_PATH not set, please source CANN set_env.sh first")
 endif()
 
+# 先定格 CANN 根为普通变量：CANN 的 ascendc.cmake 在 include 过程中会改写
+# ENV{ASCEND_HOME_PATH}（include 后 $ENV 展开的 EXISTS 判假），此后只引用 ${CANN_ROOT}
+set(CANN_ROOT "$ENV{ASCEND_HOME_PATH}")
+
 if(NOT DEFINED SOC_VERSION)
     set(SOC_VERSION "ascend950pr_9599" CACHE STRING "SoC version for ascendc fatbin build (A5: ascend950pr_<id> / ascend950dt_<id>)")
 endif()
@@ -43,33 +47,22 @@ if(NOT EXISTS ${ASCENDC_CMAKE})
 endif()
 include(${ASCENDC_CMAKE})
 
-# ── E3/E1 内核侧 API 头解析（平移 aiv_urma_poc 同款四路逻辑）──
-#   adv_api/hcomm/hcomm.h        → AscendC::Hcomm 设备侧 API（E3 库对照）
-#   c_api/vector_datamove/...    → asc_copy_ub2gm_align 等（E1 写穿原语）
-#   优先级：ASC_DEVKIT_ROOT 显式指定 → CANN 自带 devkit($ASCEND_HOME_PATH/asc/include)
-#           → ~/asc-devkit → ASC_COMM_ROOT 兼容拷贝
-set(WP_DEVKIT_INCLUDE_DIR "")
-if(ASC_DEVKIT_ROOT AND EXISTS "${ASC_DEVKIT_ROOT}/include/adv_api/hcomm/hcomm.h")
-    set(WP_DEVKIT_INCLUDE_DIR "${ASC_DEVKIT_ROOT}/include")
-elseif(EXISTS "$ENV{ASCEND_HOME_PATH}/asc/include/adv_api/hcomm/hcomm.h")
-    set(WP_DEVKIT_INCLUDE_DIR "$ENV{ASCEND_HOME_PATH}/asc/include")
-    # 捆绑 devkit 的 c_api/defs/type.h 与 version/asc_devkit_version.h 在 $ASCEND_HOME_PATH/include
-    if(EXISTS "$ENV{ASCEND_HOME_PATH}/include/version/asc_devkit_version.h")
-        list(APPEND WP_DEVKIT_INCLUDE_DIR "$ENV{ASCEND_HOME_PATH}/include")
-    endif()
-elseif(EXISTS "$ENV{HOME}/asc-devkit/include/adv_api/hcomm/hcomm.h")
-    set(WP_DEVKIT_INCLUDE_DIR "$ENV{HOME}/asc-devkit/include")
-elseif(ASC_COMM_ROOT AND EXISTS "${ASC_COMM_ROOT}/include/aicore/hcomm/hcomm.h")
-    set(WP_DEVKIT_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/hcomm_compat/include")
-    file(COPY ${ASC_COMM_ROOT}/include/aicore/hcomm/ DESTINATION ${WP_DEVKIT_INCLUDE_DIR}/adv_api/hcomm)
-else()
-    message(FATAL_ERROR "adv_api/hcomm/hcomm.h not found（E3 库对照需要）。任选其一：
-  1) cmake -DASC_DEVKIT_ROOT=<devkit 根>（含 include/adv_api/hcomm/hcomm.h）
-  2) 安装自带 devkit 的 CANN（$ASCEND_HOME_PATH/asc/include/adv_api/hcomm/hcomm.h）
-  3) ~/asc-devkit/include/adv_api/hcomm/hcomm.h
-  4) cmake -DASC_COMM_ROOT=<asc-comm 根>（include/aicore/hcomm → 兼容拷贝）")
+# ── E3/E1 内核侧 API 头（产品内核同款实证目录）──
+#   asccomm/asccomm.h          → asc::asccomm_impl AIV 经典 API（E3 库对照）
+#   c_api/vector_datamove/...  → asc_copy_ub2gm_align 等（E1 写穿原语）
+#   CANN 标准落位（对齐官方 asc-comm scripts/package/build_package.sh 布局）：
+#     $ASCEND_HOME_PATH/asc/include/comm_api/aicore/asccomm（公共头）
+#     $ASCEND_HOME_PATH/asc/impl/comm_api/aicore/asccomm（impl 树——相对链自解析）
+#   注：CANN beta.2 自带 aarch64-linux/asc/include/adv_api/hcomm/hcomm.h 为半套
+#   （缺 impl 兄弟树，:478 相对链断）——弃用，直调 asccomm 层。
+set(ASCCOMM_INC "${CANN_ROOT}/asc/include/comm_api/aicore")
+if(NOT EXISTS "${ASCCOMM_INC}/asccomm/asccomm.h")
+    message(FATAL_ERROR "asccomm/asccomm.h not found: ${ASCCOMM_INC}/asccomm/asccomm.h\n"
+        "按 CANN 标准布局放置（对齐 asc-comm scripts/package/build_package.sh）：\n"
+        "  cp -r <asc-comm>/include/aicore/asccomm $ASCEND_HOME_PATH/asc/include/comm_api/aicore/\n"
+        "  cp -r <asc-comm>/src/aicore/asccomm     $ASCEND_HOME_PATH/asc/impl/comm_api/aicore/")
 endif()
-message(STATUS "wp: devkit include = ${WP_DEVKIT_INCLUDE_DIR}")
+message(STATUS "wp: ASCOMM_INC = ${ASCCOMM_INC}")
 
 # ── kernel：独立算子二进制（fatbin，符号原名 wqe_proto）──
 ascendc_fatbin_library(wqe_proto_kernel
@@ -78,12 +71,14 @@ ascendc_fatbin_library(wqe_proto_kernel
 if(COMMAND ascendc_include_directories)
     ascendc_include_directories(wqe_proto_kernel PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/common
-        ${WP_DEVKIT_INCLUDE_DIR}
+        ${ASCCOMM_INC}
+        ${CANN_ROOT}/include
     )
 else()
     target_include_directories(wqe_proto_kernel PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/common
-        ${WP_DEVKIT_INCLUDE_DIR}
+        ${ASCCOMM_INC}
+        ${CANN_ROOT}/include
     )
 endif()
 
