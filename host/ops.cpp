@@ -77,6 +77,32 @@ void GatherSubmit(uint64_t residentKv, uint64_t residentBlockTable, uint64_t hos
     args.residentTableWidth = residentTableWidth;
     args.hostBlkNum = hostBlkNum;
     args.residentBlkNum = residentBlkNum;
+    // ctx 预置（07 形态）：核间无关参数写入 workspace 头部（各核共享），VF 直读。
+    // 可见性与表张量预置同源（host DMA 写 → lane 读，scatter/07 实证）；同步拷贝
+    // 保证先于 launch 就位；图模式下于捕获期执行一次，回放读同一份持久内容。
+    uint32_t bsShift = 0;
+    while ((1ULL << bsShift) < static_cast<uint64_t>(blockSize)) {
+        ++bsShift;
+    }
+    SimtGatherCtx ctx{};
+    ctx.topk = topkTokenPositions;
+    ctx.slots = residentSlots;
+    ctx.mask = missMask;
+    ctx.poolIdx = requestPoolIndices;
+    ctx.hostTbl = hostBlockTable;
+    ctx.resTbl = residentBlockTable;
+    ctx.kvAddr = rmtKvAddr;
+    ctx.residentKv = residentKv;
+    ctx.kvRecBytes = static_cast<uint64_t>(kvDim) * kvElemSize;
+    ctx.queryCount = queryCount;
+    ctx.bsShift = bsShift;
+    ctx.bsMask = blockSize - 1U;
+    ctx.hostPoolCap = hostPoolCapacity;
+    ctx.hostTblW = hostTableWidth;
+    ctx.resTblW = residentTableWidth;
+    ctx.hostBlkNum = hostBlkNum;
+    ctx.resBlkNum = residentBlkNum;
+    CopyH2D(workspace, &ctx, sizeof(ctx));
     LaunchKernel(KernelId::GATHER, &args, sizeof(args), blockDim, stream);
 }
 

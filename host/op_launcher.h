@@ -40,6 +40,9 @@ int64_t PollStatus(uint64_t statusAddr, int64_t timeoutUs);
 // 读回状态槽当前值（result 校验/诊断用；memcpy 失败返回全 1）
 uint64_t PeekStatus(uint64_t statusAddr);
 
+// host→device 同步小拷贝（gather ctx 预置等；同步语义保证数据先于后续 launch 就位）
+void CopyH2D(uint64_t dst, const void *src, size_t bytes);
+
 // HostArgs launch：args = 参数结构体（调用方保证与内核签名布局一致），
 // 内部做 8B 对齐补零 + 尾槽追加 + AIV 引擎属性
 void LaunchKernel(KernelId id, const void *args, size_t argsSize, uint32_t blockDim, uint64_t stream);

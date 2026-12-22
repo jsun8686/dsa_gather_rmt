@@ -8,7 +8,8 @@
  * 隐藏参数；不对齐放置会被内核按对齐 ABI 读成垃圾地址）。
  *
  * 状态页协议（每核独占 64B 槽，statusGm + blockIdx*64）：
- *   非终态：word0 低 32 位 = 阶段码（E2/E3/E4），高 32 位 = 0（host 继续轮询）；
+ *   非终态：word0 低 32 位 = 阶段码（E1 入口活性回声/E2/E3/E4），高 32 位 = 0
+ *   （host 继续轮询；E1 为诊断瞬态，正常流程被 VF 的 E2 覆盖）；
  *   终态：  word0 = (doneSeq=1 << 32) | errCode；
  *   word1   = 搬运作数（gather=record 数 / scatter=行数），终态后有效。
  *
@@ -76,6 +77,33 @@ struct DsaGatherRmtArgs {
     uint32_t hostBlkNum;         // 源物理块数（越界防御）
     uint32_t residentBlkNum;     // 目标物理块数（越界防御）
     uint32_t reserved;
+};
+
+// ── dsa_gather_rmt SIMT ctx（07 形态：host 预置 GM 结构体，VF 直读）──────
+// 提交时由 host 写入 workspace 头部（workspace+0，各核共享，≤256B 区）。
+// 仅收核间无关字段（表指针 + 几何标量，与表张量预置同源同可见性：
+// host DMA 写 → lane 读，scatter/07 均实证）；每核量（pair 区间、通道、
+// 状态槽）由入口解析后直传 VF。入口不写 GM（"入口 scalar store → VF
+// lane 读"无管线先例，实测不可见——gather 崩溃根因，勿回退此形态）。
+struct SimtGatherCtx {
+    uint64_t topk;            // [numReq*queryCount] int32 源 token 位置
+    uint64_t slots;           // [numReq*queryCount] int32 目标 slot
+    uint64_t mask;            // [numReq*queryCount] int32 搬运开关（1=搬）
+    uint64_t poolIdx;         // [numReq] int32 batch 行→稳定池行
+    uint64_t hostTbl;         // [poolCap*W_src] int32 池行→源物理块
+    uint64_t resTbl;          // [numReq*W_dst] int32 batch 行→目标物理块
+    uint64_t kvAddr;          // [P_src] int64 源物理块→远端 kv 基址
+    uint64_t residentKv;      // 本端目标物理块池基址
+    uint64_t kvRecBytes;      // 单记录字节
+    uint64_t queryCount;      // 每请求槽位宽
+    uint32_t bsShift;         // blockSize 移位几何（host 层校验 2 的幂）
+    uint32_t bsMask;
+    uint32_t hostPoolCap;     // 池行数
+    uint32_t hostTblW;        // 源页表宽
+    uint32_t resTblW;         // 目标页表宽
+    uint32_t hostBlkNum;      // 源物理块数
+    uint32_t resBlkNum;       // 目标物理块数
+    uint32_t reserved;        // 8B 对齐补齐
 };
 
 #endif  // DSA_RMT_TYPES_H

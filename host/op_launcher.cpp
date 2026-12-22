@@ -257,6 +257,20 @@ uint64_t PeekStatus(uint64_t statusAddr)
     return v;
 }
 
+void CopyH2D(uint64_t dst, const void *src, size_t bytes)
+{
+    if (!inited) {
+        throw std::runtime_error("launcher not inited");
+    }
+    if (bytes == 0) {
+        return;
+    }
+    if (rt.aclrtMemcpy(reinterpret_cast<void *>(dst), bytes, src, bytes, 1 /*H2D*/) != 0) {
+        throw std::runtime_error("copy h2d failed, dst=" + std::to_string(dst) +
+                                 " bytes=" + std::to_string(bytes));
+    }
+}
+
 void LaunchKernel(KernelId id, const void *argsStruct, size_t argsSize, uint32_t blockDim, uint64_t stream)
 {
     if (!inited) {

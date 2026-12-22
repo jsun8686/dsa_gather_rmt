@@ -16,6 +16,7 @@ using namespace AscendC;
 
 // 状态页协议（布局与语义见 common/dsa_rmt_types.h 头注释，host 内核两端一致）
 constexpr uint64_t DSA_RMT_STATUS_PENDING = 0;
+constexpr uint64_t DSA_RMT_STAGE_ENTRY_ALIVE = 0xE1;  // 入口活性回声（诊断瞬态，被 E2 覆盖）
 constexpr uint64_t DSA_RMT_STAGE_INIT_OK = 0xE2;
 constexpr uint64_t DSA_RMT_STAGE_QUEUE_OK = 0xE3;
 constexpr uint64_t DSA_RMT_STAGE_COMMIT_OK = 0xE4;
