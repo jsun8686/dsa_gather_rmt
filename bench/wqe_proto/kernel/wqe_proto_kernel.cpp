@@ -492,10 +492,10 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         st(18) = window;
         st(19) = dbVa;
         st(20) = cqVa;
-        st(21) = sqCtx->ubJfs.headAddr;
-        st(22) = sqCtx->ubJfs.tailAddr;
-        st(23) = cqCtx->ubJfc.dbVa;
-        st(24) = cqCtx->ubJfc.tailAddr;
+        st(21) = sqCtx->contextInfo.ubJfs.headAddr;
+        st(22) = sqCtx->contextInfo.ubJfs.tailAddr;
+        st(23) = cqCtx->contextInfo.ubJfc.dbVa;
+        st(24) = cqCtx->contextInfo.ubJfc.tailAddr;
         st(25) = lastHeadVal;
         st(26) = static_cast<uint64_t>(lastCqConsume);
         st(27) = static_cast<uint64_t>(lastHead0);
