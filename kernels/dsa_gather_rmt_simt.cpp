@@ -99,8 +99,9 @@ __simt_callee__ inline bool DsaSimtResolveHit(const __gm__ SimtGatherCtx *ctx, u
 // 位，同一算术重推导）；rank/size 为组常量。长命 per-lane 状态只存纯 u64 通道值——
 // __ubuf__* 指针与 u32 字段不进跨屏障长命数组（寄存器压力回落旧内核量级，杜绝库共享
 // 域被编译器寄存器缓存跨 group.sync() 复用的土壤）
-inline asc::simt::ubc_ctp_batch_handle DsaSimtBatchHandle(uint64_t channel, uint32_t h,
-                                                            __ubuf__ uint8_t *batchBuf, uint32_t rank)
+__simt_callee__ inline asc::simt::ubc_ctp_batch_handle DsaSimtBatchHandle(uint64_t channel, uint32_t h,
+                                                                           __ubuf__ uint8_t *batchBuf,
+                                                                           uint32_t rank)
 {
     asc::simt::ubc_ctp_batch_handle bh;
     bh.channel = channel;
