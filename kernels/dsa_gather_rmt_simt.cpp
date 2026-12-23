@@ -5,9 +5,10 @@
  * 读取 per-token 记录（kv‖rope 拼接单条），URMA 单边读直写本端 resident 物理块池。
  *
  * 执行模型：__global__ __aicore__ 入口按核均分 pair（request × query 槽位），
- * 每核 cce::async_invoke 起 1024-lane 协作组驱动本核全部通道（多段路由：实体
- * channel_num ≤ 8 条，通道句柄在实体扩展槽 offset 24 起的 fork 布局；轮次按
- * r mod nCh 条纹分派，每通道独立批上下文/在途界护/收尾 drain）。
+ * 每核 cce::async_invoke 起 1024-lane 协作组驱动本核全部通道（多段路由 Plan B：
+ * 每核 nCh ≤ 8 个独立 endpoint 各一通道，实体平铺表 [core*nCh+c]、句柄在实体
+ * offset 0 原位；轮次按 r mod nCh 条纹分派，每通道独立批上下文/在途界护/收尾
+ * drain）。
  *
  * chunk 两相结构（workspace 动态容量，逐 chunk 复用）：
  *   准备段：lane 各扫本核 pair 区间的连续子块——计数遍（mask）→ rank0 前缀 →
@@ -112,9 +113,9 @@ __simt_callee__ inline asc::simt::ubc_ctp_batch_handle DsaSimtBatchHandle(uint64
 }
 
 __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
-    const __gm__ SimtGatherCtx *ctx, __gm__ uint8_t *listBase, __gm__ uint64_t *statusSlot, uint64_t mcEntity,
-    uint64_t pairBegin, uint64_t pairEnd, __ubuf__ uint8_t *batchBuf, __ubuf__ uint32_t *counts,
-    __ubuf__ uint64_t *errState)
+    const __gm__ SimtGatherCtx *ctx, __gm__ uint8_t *listBase, __gm__ uint64_t *statusSlot,
+    const __gm__ uint64_t *mcCore, uint64_t pairBegin, uint64_t pairEnd, __ubuf__ uint8_t *batchBuf,
+    __ubuf__ uint32_t *counts, __ubuf__ uint64_t *errState)
 {
     auto group = cooperative_groups::this_thread_block();
     const uint32_t rank = static_cast<uint32_t>(group.thread_rank());
@@ -146,20 +147,18 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
         return;
     }
 
-    // 多段路由：实体（fork 扩展）→ 通道数 + 每通道句柄。布局：offset 0 兼容镜像
-    // handle[0]、offset 8 = channel_num、offset 24 起 = channel_handles[8]（与
-    // asccomm_inner_def.h 的 multi_channel_entity 扩展一致；原始偏移读避免类型引入）
-    const __gm__ uint8_t *mcEnt = reinterpret_cast<const __gm__ uint8_t *>(mcEntity);
-    const uint32_t nChRaw = *reinterpret_cast<const __gm__ uint32_t *>(mcEnt + 8);
+    // 多段路由（Plan B）：mcCore = 本核实体切片（平铺表 [core*nCh + c]，每实体恒
+    // 1 通道——句柄在实体 offset 0 原位，与 scatter 读法同构）；通道数由 ctx 携带
+    // （host 预置 nChannels）。句柄瘦身：长命 per-lane 状态只存纯 u64 通道值
+    // （channelsCache）；context 恒可由 batchBuf+h×256 推导、rank/size 为组常量——
+    // 调用时经 DsaSimtBatchHandle 现构短命句柄（见其注释）
+    const uint32_t nChRaw = ctx->nChannels;
     const uint32_t nCh = nChRaw < 1U ? 1U : (nChRaw > DSA_SIMT_MAX_CHANNELS ? DSA_SIMT_MAX_CHANNELS : nChRaw);
-    const __gm__ uint64_t *chTbl = reinterpret_cast<const __gm__ uint64_t *>(mcEnt + 24);
-    // 句柄瘦身：长命 per-lane 状态只存纯 u64 通道值（channelsCache）；context 恒可由
-    // batchBuf+h×256 推导、rank/size 为组常量——调用时经 DsaSimtBatchHandle 现构短命
-    // 句柄（见其注释）
     uint64_t channelsCache[DSA_SIMT_MAX_CHANNELS] = {0};
     for (uint32_t c = 0; c < nCh; ++c) {
+        const uint64_t channel = *reinterpret_cast<const __gm__ uint64_t *>(mcCore[c]);  // 实体 offset 0
         const asc::simt::ubc_ctp_batch_handle mk = ac.make_batch_handle(
-            chTbl[c], batchBuf + c * DSA_SIMT_BATCH_CTX_BYTES, DSA_SIMT_BATCH_CTX_BYTES, group);
+            channel, batchBuf + c * DSA_SIMT_BATCH_CTX_BYTES, DSA_SIMT_BATCH_CTX_BYTES, group);
         channelsCache[c] = mk.channel;
     }
     // 取证（rank0，状态页空闲字 [2..7]——协议只写 [0]/[1]）：w2 = 存活标记（CTX 字节
@@ -406,7 +405,11 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
     }
 
     const __gm__ uint64_t *mcTbl = reinterpret_cast<const __gm__ uint64_t *>(rmtMultiChannels);
-    const uint64_t mcEntity = mcTbl[coreId];  // 本核通道实体地址（VF 读 channel_num + 扩展槽句柄）
+    // Plan B：平铺实体表 [core*nCh + c]（每实体恒 1 通道，句柄在 offset 0 原位）；
+    // 本核切片基址传 VF（VF 经 ctx->nChannels 取通道数）
+    const uint32_t nChRaw = ctx->nChannels;
+    const uint32_t nCh = nChRaw < 1U ? 1U : (nChRaw > DSA_SIMT_MAX_CHANNELS ? DSA_SIMT_MAX_CHANNELS : nChRaw);
+    const __gm__ uint64_t *mcCore = mcTbl + static_cast<uint64_t>(coreId) * nCh;
 
     // slice 步长从 host 预置 ctx 推导（python/host/kernel 三端同源公式）
     const __gm__ SimtGatherCtx *ctx = reinterpret_cast<const __gm__ SimtGatherCtx *>(workspace);
@@ -430,7 +433,7 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
     // 正路 cce::async_invoke（与 simt_api 内部实现同构）
     cce::async_invoke<DsaGatherRmtVf>(dim3(DSA_SIMT_LANES),
                                       reinterpret_cast<const __gm__ SimtGatherCtx *>(workspace), listBase,
-                                      statusSlot, mcEntity, pairBegin, pairEnd,
+                                      statusSlot, mcCore, pairBegin, pairEnd,
                                       reinterpret_cast<__ubuf__ uint8_t *>(batchBuffer), counts, errState);
     DsaRmtKernelEpilogue();
 }

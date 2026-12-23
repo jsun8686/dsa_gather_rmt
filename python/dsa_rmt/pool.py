@@ -44,8 +44,9 @@ class RmtPool:
         self.hcomm_lib = hcomm_lib
         self.rootinfo_path = rootinfo_path
         self.timeout_sec = timeout_sec
-        self.mc = []             # [n_cores] 每核 multi_channel_handle（u64 device 地址，每核一实体含 n 条通道）
-        self.mc_table = None     # int64 [n_cores] device 常驻表（内核 rmtMultiChannels，条目 = 实体地址）
+        self.mc = []             # [n_cores*n_channels] 每实体 multi_channel_handle（u64 device 地址，每实体 1 通道）
+        self.mc_table = None     # int64 [n_cores*n_channels] gather 用平铺实体表（内核 rmtMultiChannels）
+        self.mc_table_ch0 = None  # int64 [n_cores] scatter 用 ch0 实体表（scatter 内核读每核首实体）
         self.seg_base = 0
         self.seg_size = 0
         self.layout = None       # bind_layout 固化的块布局参数（dict）
@@ -59,18 +60,19 @@ class RmtPool:
 
     # ── 生命周期 ────────────────────────────────────────────────────────
     def create(self, hbm_addr: int, hbm_size: int, fatbin_path: str) -> None:
-        """建会话：init → 逐核 mem_reg → link（握手+每核 n 条通道）→ ops_init → 表固化。"""
+        """建会话：init（每核 nCh endpoint）→ 逐 endpoint mem_reg → link（握手 +
+        每 (g,n) 一实体）→ ops_init → 表固化。"""
         if self._created:
             raise RuntimeError("pool already created")
         if self.n_cores < 1 or self.n_cores > 48:
             raise ValueError("n_cores must be in [1,48], got %d" % self.n_cores)
         if self.channels_per_core < 1 or self.channels_per_core > 8:
             raise ValueError("channels_per_core must be in [1,8], got %d" % self.channels_per_core)
-        _dsa_rmt.init(self.device_id, self.rootinfo_path, self.acl_lib, self.hcomm_lib, self.n_cores)
+        _dsa_rmt.init(self.device_id, self.rootinfo_path, self.acl_lib, self.hcomm_lib, self.n_cores,
+                      self.channels_per_core)
         _dsa_rmt.mem_reg(hbm_addr, hbm_size, "dsa_rmt_hbm")
         try:
-            mc, seg_base, seg_size, _port_base, _tag = _dsa_rmt.link(self.server_ip, self.server_port,
-                                                                     self.channels_per_core)
+            mc, seg_base, seg_size, _port_base, _tag = _dsa_rmt.link(self.server_ip, self.server_port)
         except Exception:
             _dsa_rmt.destroy_link()
             raise
@@ -79,9 +81,12 @@ class RmtPool:
         self.seg_size = int(seg_size)
         _dsa_rmt.ops_init(self.device_id, fatbin_path)
         # 常驻表：CPU 构造再 .to(dev)（规避 torch_npu 直接在 NPU 上建 int64 张量的
-        # internal-format 告警）
+        # internal-format 告警）。gather 表 = 平铺 [n_cores*n_ch]；scatter 表 = 每核 ch0
         dev = torch.device("npu", self.device_id)
         self.mc_table = torch.tensor([int(h) for h in self.mc], dtype=torch.int64).to(dev)
+        self.mc_table_ch0 = torch.tensor(
+            [int(self.mc[i * self.channels_per_core]) for i in range(self.n_cores)],
+            dtype=torch.int64).to(dev)
         self._status_count = 8 * self.n_cores
         self._status_base = _dsa_rmt.alloc_status(self._status_count)
         self._created = True
@@ -116,6 +121,7 @@ class RmtPool:
 
         self.mc = []
         self.mc_table = None
+        self.mc_table_ch0 = None
         self.layout = None
         self.kv_addr = None
         self.route = None
@@ -163,7 +169,7 @@ class RmtPool:
         stream = torch.npu.current_stream().npu_stream
         lay = self.layout
         _dsa_rmt.scatter_submit(src_kv.data_ptr(), src_blk_list.data_ptr(),
-                                dst_blk_list.data_ptr(), self.mc_table.data_ptr(), self.route.data_ptr(),
+                                dst_blk_list.data_ptr(), self.mc_table_ch0.data_ptr(), self.route.data_ptr(),
                                 self.kv_addr.data_ptr(), status,
                                 int(src_blk_list.shape[0]), lay["block_size"], lay["kv_dim"],
                                 lay["kv_elem_size"],

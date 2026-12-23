@@ -136,18 +136,23 @@ def _validate(resident_kv, resident_block_table, host_block_table, request_pool_
 
 def npu_dsa_gather_rmt_submit(resident_kv, resident_block_table, host_block_table,
                               request_pool_indices, topk_token_positions, resident_slots, miss_mask,
-                              block_size, num_requests, rmt_mc_list, rmt_mc_index, rmt_kv_addr):
+                              block_size, num_requests, rmt_mc_list, rmt_mc_index, rmt_kv_addr,
+                              n_channels=1):
     """dsa_gather_rmt 纯提交：launch 到当前流，返回等待句柄。
 
     resident_kv 为目标 KV 物理块池（[P, block_size, 1, kv_dim]，rope 融入：
     kv_dim = kv 在前、rope 拼接在后的整条记录元素数）。
-    并行核数由 rmt_mc_list 长度决定（= 建链 n_cores）。
+    rmt_mc_list 为平铺实体表 [n_cores*n_channels]（每实体恒 1 通道，Plan B）；
+    并行核数 = len/n_channels。
     """
     bs, nreq, kv_dim, kv_elem, res_blk, host_blk = _validate(
         resident_kv, resident_block_table, host_block_table, request_pool_indices,
         topk_token_positions, resident_slots, miss_mask, block_size, num_requests,
         rmt_mc_list, rmt_mc_index, rmt_kv_addr)
-    bd = int(rmt_mc_list.shape[0])
+    mc_cnt = int(rmt_mc_list.shape[0])
+    if n_channels < 1 or mc_cnt % n_channels != 0:
+        raise ValueError("rmt_mc_list length %d not divisible by n_channels=%d" % (mc_cnt, n_channels))
+    bd = mc_cnt // n_channels
     st = _acquire_status(resident_kv.device, bd)
     pairs = nreq * int(topk_token_positions.shape[1])
     ws, ws_slice = _acquire_workspace(resident_kv.device, bd, pairs)
@@ -158,7 +163,7 @@ def npu_dsa_gather_rmt_submit(resident_kv, resident_block_table, host_block_tabl
         miss_mask.data_ptr(), rmt_mc_list.data_ptr(), rmt_mc_index.data_ptr(), rmt_kv_addr.data_ptr(),
         st, ws, ws_slice, nreq, topk_token_positions.shape[1], bs, kv_dim, kv_elem,
         host_block_table.shape[0], host_block_table.shape[1], resident_block_table.shape[1],
-        host_blk, res_blk, stream, bd)
+        host_blk, res_blk, stream, bd, n_channels)
     return DsaRmtOpStatus(st, bd)
 
 

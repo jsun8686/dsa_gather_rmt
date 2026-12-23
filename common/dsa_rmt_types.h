@@ -109,7 +109,8 @@ struct SimtGatherCtx {
     uint32_t resTblW;         // 目标页表宽
     uint32_t hostBlkNum;      // 源物理块数（=块波次总数）
     uint32_t resBlkNum;       // 目标物理块数
-    uint32_t reserved;        // 8B 对齐补齐
+    uint32_t nChannels;       // 每核通道数（Plan B 多段路由：rmtMultiChannels 实体表
+                               // 按 [core*nChannels + c] 平铺，每实体恒 1 通道）
 };
 
 #endif  // DSA_RMT_TYPES_H

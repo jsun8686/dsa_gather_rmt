@@ -46,11 +46,16 @@ void GatherSubmit(uint64_t residentKv, uint64_t residentBlockTable, uint64_t hos
                   uint64_t status, uint64_t workspace, uint64_t workspaceBytes, uint32_t numRequests,
                   uint32_t queryCount, uint32_t blockSize, uint32_t kvDim, uint32_t kvElemSize,
                   uint32_t hostPoolCapacity, uint32_t hostTableWidth, uint32_t residentTableWidth,
-                  uint32_t hostBlkNum, uint32_t residentBlkNum, uint64_t stream, uint32_t blockDim)
+                  uint32_t hostBlkNum, uint32_t residentBlkNum, uint64_t stream, uint32_t blockDim,
+                  uint32_t channelsPerCore)
 {
     CheckCommon(blockSize, queryCount, numRequests, kvDim, kvElemSize);
     if (blockDim == 0) {
         throw std::runtime_error("dsa_gather_rmt: blockDim must be positive");
+    }
+    if (channelsPerCore == 0 || channelsPerCore > 8) {
+        throw std::runtime_error("dsa_gather_rmt: channelsPerCore must be in [1,8], got " +
+                                 std::to_string(channelsPerCore));
     }
     if (workspace == 0) {
         throw std::runtime_error("dsa_gather_rmt: workspace must be a valid device buffer (python 层池化分配)");
@@ -111,6 +116,7 @@ void GatherSubmit(uint64_t residentKv, uint64_t residentBlockTable, uint64_t hos
     ctx.resTblW = residentTableWidth;
     ctx.hostBlkNum = hostBlkNum;
     ctx.resBlkNum = residentBlkNum;
+    ctx.nChannels = channelsPerCore;  // Plan B：每核通道数（实体表平铺步长）
     // ctx 指纹短路：同内容重复提交（eager repeat/图捕获）跳过 H2D——同步拷贝不可被
     // 图捕获，捕获期提交必须命中短路。契约：图捕获前须有同内容 eager 提交（本仓
     // 测试流程 warmup 先行天然满足；冷捕获将得到显式报错而非静默错）。

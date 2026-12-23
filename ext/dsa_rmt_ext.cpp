@@ -3,8 +3,9 @@
  * DSA remote-memory operators is licensed under Mulan PSL v2.
  * dsa_rmt 单一 pybind 模块：
  *   - client 建链（n_cores 同 EID 独立 endpoint + 逐核注册 + 逐核
- *     make_multi_channel_handle（每核 nChPerCore 条通道，port=base+g*nCh+n / 名
- *     tag[_c<g>[_<n>]] 与 server 对称）；
+ *     make_multi_channel_handle（每 (g,n) 一 endpoint 一实体一通道：port=base+
+ *     g*nCh+n / 名 tag[_c<g>[_<n>]] 与 server 对称；Plan B——Jetty 随 endpoint
+ *     隔离，同 endpoint 多通道建链实测崩溃）；
  *   - 算子提交绑定（host 层 GatherSubmit/ScatterSubmit + 状态页池原语）。
  *
  * 会话生命周期：link() 建立的 TCP 连接保持至 destroy_link()（服务端以 EOF 判会话
@@ -42,6 +43,7 @@ namespace py = pybind11;
 namespace {
 
 constexpr uint32_t CLI_MAX_CORES = DSA_RMT_MAX_CORES;
+constexpr uint32_t CLI_MAX_ENDPOINTS = DSA_RMT_MAX_CORES * DSA_RMT_MAX_CH_PER_CORE;  // 核×每核通道
 
 const char *TsNow()
 {
@@ -108,11 +110,16 @@ struct DynApi {
 
 DynApi g_api{};
 EndpointDesc g_localDesc{};
-EndpointHandle g_endpoints[CLI_MAX_CORES]{};      // 每核一个独立 endpoint（同 EID）
+// Plan B（多段路由）：每核 nCh 个独立 endpoint（同 EID；Jetty/SQ 随 endpoint 隔离，
+// hcomm 每 endpoint 只能兑现一条通道——实测同 endpoint 双通道建链即崩）。endpoint
+// 布局 = 平铺 [g*nCh + n]；每 endpoint 一实体一通道，句柄在实体 offset 0 原位。
+EndpointHandle g_endpoints[CLI_MAX_ENDPOINTS]{};
 uint32_t g_endpointNum = 0;
-HcommMemHandle g_memHandles[CLI_MAX_CORES]{};     // 各 endpoint 上本地池的注册句柄
+uint32_t g_cores = 0;      // 逻辑核数（hello.nCores 语义）
+uint32_t g_chPerCore = 1;  // 每核 endpoint/通道数（hello.nChPerCore 语义）
+HcommMemHandle g_memHandles[CLI_MAX_ENDPOINTS]{};
 uint32_t g_memNum = 0;
-asc::multi_channel_handle g_mc[CLI_MAX_CORES]{};  // 每核一个多通道句柄（挂 endpoint[g]）
+asc::multi_channel_handle g_mc[CLI_MAX_ENDPOINTS]{};  // 每核 nCh 个实体（每 endpoint 一个）
 uint32_t g_mcNum = 0;
 void *g_memDesc = nullptr;  // g=0 的导出 desc（跨 g 一致性由 mem_reg 校验背书）
 uint32_t g_memDescLen = 0;
@@ -151,9 +158,10 @@ void DestroyMc()
 }  // namespace
 
 // 初始化：SetDevice → phyId → rootinfo EID → desc（DEVICE+EID+拓扑四元组）→
-// 每核 HcommEndpointCreate（同 desc；hcomm 无 EID 判重，ctx/MR 进程级去重）
+// 每核 nCh 个 HcommEndpointCreate（同 desc；hcomm 无 EID 判重，ctx/MR 进程级去重）
+// ——Plan B：endpoint 平铺 [g*nCh+n]，每 endpoint 恰一通道（Jetty 随 endpoint 隔离）
 void CliInit(int deviceId, const std::string &rootinfoPath, const std::string &aclLib,
-             const std::string &hcommLib, uint32_t nCores)
+             const std::string &hcommLib, uint32_t nCores, uint32_t channelsPerCore)
 {
     if (g_inited) {
         throw std::runtime_error("client already inited");
@@ -161,6 +169,16 @@ void CliInit(int deviceId, const std::string &rootinfoPath, const std::string &a
     if (nCores == 0 || nCores > CLI_MAX_CORES) {
         throw std::runtime_error("n_cores must be in [1," + std::to_string(CLI_MAX_CORES) + "], got " +
                                  std::to_string(nCores));
+    }
+    if (channelsPerCore == 0 || channelsPerCore > DSA_RMT_MAX_CH_PER_CORE) {
+        throw std::runtime_error("channels_per_core must be in [1," +
+                                 std::to_string(DSA_RMT_MAX_CH_PER_CORE) + "], got " +
+                                 std::to_string(channelsPerCore));
+    }
+    const uint32_t epTotal = nCores * channelsPerCore;
+    if (epTotal > CLI_MAX_ENDPOINTS) {
+        throw std::runtime_error("n_cores*channels_per_core must be <= " + std::to_string(CLI_MAX_ENDPOINTS) +
+                                 ", got " + std::to_string(epTotal));
     }
     void *aclLibH = dlopen(aclLib.c_str(), RTLD_NOW | RTLD_GLOBAL);
     if (aclLibH == nullptr) {
@@ -223,20 +241,23 @@ void CliInit(int deviceId, const std::string &rootinfoPath, const std::string &a
                g_localDesc.loc.device.superDevId, g_localDesc.loc.device.serverIdx,
                g_localDesc.loc.device.superPodIdx);
     }
-    for (uint32_t g = 0; g < nCores; ++g) {
-        HcommResult ret = g_api.HcommEndpointCreate(&g_localDesc, &g_endpoints[g]);
-        if (ret != 0 || g_endpoints[g] == nullptr) {
-            for (uint32_t j = 0; j < g; ++j) {
+    for (uint32_t i = 0; i < epTotal; ++i) {
+        HcommResult ret = g_api.HcommEndpointCreate(&g_localDesc, &g_endpoints[i]);
+        if (ret != 0 || g_endpoints[i] == nullptr) {
+            for (uint32_t j = 0; j < i; ++j) {
                 (void)g_api.HcommEndpointDestroy(g_endpoints[j]);
                 g_endpoints[j] = nullptr;
             }
             g_endpointNum = 0;
-            throw std::runtime_error("HcommEndpointCreate(core " + std::to_string(g) + ") ret=" +
+            throw std::runtime_error("HcommEndpointCreate(ep " + std::to_string(i) + ") ret=" +
                                      std::to_string(ret));
         }
-        g_endpointNum = g + 1;
+        g_endpointNum = i + 1;
     }
-    printf("[cli] per-core endpoints ok (same EID, independent Jetty per endpoint), cores=%u\n", nCores);
+    g_cores = nCores;
+    g_chPerCore = channelsPerCore;
+    printf("[cli] endpoints ok (same EID, independent Jetty per endpoint), cores=%u ch/core=%u endpoints=%u\n",
+           nCores, channelsPerCore, epTotal);
     g_inited = true;
 }
 
@@ -280,16 +301,13 @@ void CliMemReg(uint64_t addr, uint64_t size, const std::string &tag)
 }
 
 // 建链（会话入口）：握手（Hello/Welcome，连接保活）→ 逐核导入 server 段 desc →
-// 逐核 make_multi_channel_handle（每核 nChPerCore 条通道，port=base+g*nCh+n，名与
-// server 对称）。返回 (mc_handles[nCores], seg_base, seg_size, port_base, tag)。
-py::tuple CliLink(const std::string &serverIp, uint16_t serverPort, uint32_t nChPerCore)
+// 每 (g,n) 一实体：endpoint[g*nCh+n] 上 make_multi_channel_handle（count=1，port=
+// base+g*nCh+n，名与 server 对称）。返回 (mc_handles[nCores*nCh], seg_base, seg_size,
+// port_base, tag)。每核通道数在 init 期定格（g_chPerCore——endpoint 拓扑静态）。
+py::tuple CliLink(const std::string &serverIp, uint16_t serverPort)
 {
     if (!g_inited) {
         throw std::runtime_error("not inited");
-    }
-    if (nChPerCore == 0 || nChPerCore > DSA_RMT_MAX_CH_PER_CORE) {
-        throw std::runtime_error("channels_per_core must be in [1," + std::to_string(DSA_RMT_MAX_CH_PER_CORE) +
-                                 "], got " + std::to_string(nChPerCore));
     }
     if (g_mcNum != 0) {
         throw std::runtime_error("link already established (destroy_link first)");
@@ -312,8 +330,8 @@ py::tuple CliLink(const std::string &serverIp, uint16_t serverPort, uint32_t nCh
     DsaRmtHello hello{};
     hello.magic = DSA_RMT_MAGIC;
     hello.version = DSA_RMT_VERSION;
-    hello.nCores = g_endpointNum;
-    hello.nChPerCore = nChPerCore;
+    hello.nCores = g_cores;      // 逻辑核数（server 据此 ×nChPerCore 建 endpoint 拓扑）
+    hello.nChPerCore = g_chPerCore;
     hello.memDescLen = g_memDescLen;
     memcpy(hello.epDesc, &g_localDesc, sizeof(g_localDesc));
     memcpy(hello.memDesc, g_memDesc, g_memDescLen);
@@ -327,7 +345,7 @@ py::tuple CliLink(const std::string &serverIp, uint16_t serverPort, uint32_t nCh
         throw std::runtime_error("recv welcome failed (server early exit?)");
     }
     if (welcome.magic != DSA_RMT_MAGIC || welcome.version != DSA_RMT_VERSION ||
-        welcome.nCores != g_endpointNum || welcome.nChPerCore != nChPerCore ||
+        welcome.nCores != g_cores || welcome.nChPerCore != g_chPerCore ||
         welcome.memDescLen == 0 ||
         welcome.memDescLen > DSA_RMT_MEM_DESC_MAX || welcome.segBase == 0) {
         close(fd);
@@ -343,7 +361,7 @@ py::tuple CliLink(const std::string &serverIp, uint16_t serverPort, uint32_t nCh
 
     // 逐核导入 server 段 desc（跨 g 解析地址一致性校验——底层假设被打破时显式报错）
     uint64_t addr0 = 0;
-    for (uint32_t g = 0; g < g_endpointNum; ++g) {
+    for (uint32_t g = 0; g < g_cores; ++g) {
         CommMem remote{};
         HcommResult ret = g_api.HcommMemImport(g_endpoints[g], welcome.memDesc, welcome.memDescLen, &remote);
         if (ret != 0) {
@@ -366,43 +384,46 @@ py::tuple CliLink(const std::string &serverIp, uint16_t serverPort, uint32_t nCh
     }
 
     const EndpointDesc *serverDesc = reinterpret_cast<const EndpointDesc *>(welcome.epDesc);
-    std::vector<uint64_t> handles(g_endpointNum, 0);
-    for (uint32_t g = 0; g < g_endpointNum; ++g) {
-        // 每核 nChPerCore 条通道：descs[n] 各带独立 port（base+g*nCh+n）与对称名
-        HcommChannelDesc descs[DSA_RMT_MAX_CH_PER_CORE]{};
-        std::string names[DSA_RMT_MAX_CH_PER_CORE];
-        for (uint32_t n = 0; n < nChPerCore; ++n) {
-            if (HcommChannelDescInit(&descs[n], 1) != 0) {
+    const uint32_t nCores = g_cores;
+    const uint32_t nCh = g_chPerCore;
+    std::vector<uint64_t> handles(static_cast<size_t>(nCores) * nCh, 0);
+    for (uint32_t g = 0; g < nCores; ++g) {
+        for (uint32_t n = 0; n < nCh; ++n) {
+            // Plan B：每 (g,n) 一 endpoint 一实体一通道（count=1——Jetty 随 endpoint 隔离，
+            // 实测同 endpoint 多通道建链崩溃）
+            HcommChannelDesc desc{};
+            if (HcommChannelDescInit(&desc, 1) != 0) {
                 CloseSessionFd();
                 throw std::runtime_error("HcommChannelDescInit failed");
             }
-            descs[n].remoteEndpoint = *serverDesc;
-            descs[n].notifyNum = 1;
-            descs[n].exchangeAllMems = true;
-            descs[n].role = HCOMM_SOCKET_ROLE_CLIENT;
-            descs[n].port = DsaRmtChannelPort(welcome.portBase, g, n, nChPerCore);  // 两侧对称公式
-            descs[n].qos = 0;
-            names[n] = ChannelName(tag, g_endpointNum, nChPerCore, g, n);  // 两侧对称命名
-            descs[n].channelName = const_cast<char *>(names[n].c_str());
-        }
-        printf("[cli] %s make_multi_channel_handle(core %u, ch=%u) enter, port=%u..%u name=%s\n", TsNow(), g,
-               nChPerCore, descs[0].port, descs[nChPerCore - 1].port, names[0].c_str());
-        HcommResult ret = asc::make_multi_channel_handle(g_endpoints[g], descs, nChPerCore, &g_mc[g]);
-        printf("[cli] %s make_multi_channel_handle(core %u, ch=%u) ret=%d\n", TsNow(), g, nChPerCore, ret);
-        if (ret != 0 || g_mc[g] == 0) {
-            for (uint32_t j = 0; j < g; ++j) {  // 失败回滚
-                (void)asc::destroy_multi_channel_handle(g_mc[j]);
-                g_mc[j] = 0;
+            desc.remoteEndpoint = *serverDesc;
+            desc.notifyNum = 1;
+            desc.exchangeAllMems = true;
+            desc.role = HCOMM_SOCKET_ROLE_CLIENT;
+            desc.port = DsaRmtChannelPort(welcome.portBase, g, n, nCh);  // 两侧对称公式
+            desc.qos = 0;
+            const std::string name = ChannelName(tag, nCores, nCh, g, n);  // 两侧对称命名
+            desc.channelName = const_cast<char *>(name.c_str());
+            const uint32_t idx = g * nCh + n;
+            printf("[cli] %s make_multi_channel_handle(ep %u, port=%u name=%s) enter\n", TsNow(), idx, desc.port,
+                   name.c_str());
+            HcommResult ret = asc::make_multi_channel_handle(g_endpoints[idx], &desc, 1, &g_mc[idx]);
+            printf("[cli] %s make_multi_channel_handle(ep %u) ret=%d\n", TsNow(), idx, ret);
+            if (ret != 0 || g_mc[idx] == 0) {
+                for (uint32_t j = 0; j < idx; ++j) {  // 失败回滚
+                    (void)asc::destroy_multi_channel_handle(g_mc[j]);
+                    g_mc[j] = 0;
+                }
+                g_mcNum = 0;
+                CloseSessionFd();
+                throw std::runtime_error("make_multi_channel_handle(ep " + std::to_string(idx) + ") ret=" +
+                                         std::to_string(ret));
             }
-            g_mcNum = 0;
-            CloseSessionFd();
-            throw std::runtime_error("make_multi_channel_handle(core " + std::to_string(g) + ") ret=" +
-                                     std::to_string(ret));
+            g_mcNum = idx + 1;
+            handles[idx] = g_mc[idx];
         }
-        g_mcNum = g + 1;
-        handles[g] = g_mc[g];
     }
-    printf("[cli] link ok (per-core handles), cores=%u ch/core=%u\n", g_endpointNum, nChPerCore);
+    printf("[cli] link ok (per-(core,ch) handles), cores=%u ch/core=%u\n", nCores, nCh);
     return py::make_tuple(handles, welcome.segBase, welcome.segSize, welcome.portBase, tag);
 }
 
@@ -474,13 +495,14 @@ void OpsGatherSubmit(uint64_t residentKv, uint64_t residentBlockTable, uint64_t 
                      uint64_t status, uint64_t workspace, uint64_t workspaceBytes, uint32_t numRequests,
                      uint32_t queryCount, uint32_t blockSize, uint32_t kvDim, uint32_t kvElemSize,
                      uint32_t hostPoolCapacity, uint32_t hostTableWidth, uint32_t residentTableWidth,
-                     uint32_t hostBlkNum, uint32_t residentBlkNum, uint64_t stream, uint32_t blockDim)
+                     uint32_t hostBlkNum, uint32_t residentBlkNum, uint64_t stream, uint32_t blockDim,
+                     uint32_t channelsPerCore)
 {
     dsa_rmt::GatherSubmit(residentKv, residentBlockTable, hostBlockTable, requestPoolIndices,
                           topkTokenPositions, residentSlots, missMask, rmtMultiChannels, rmtChannelIdx,
                           rmtKvAddr, status, workspace, workspaceBytes, numRequests, queryCount, blockSize,
                           kvDim, kvElemSize, hostPoolCapacity, hostTableWidth, residentTableWidth, hostBlkNum,
-                          residentBlkNum, stream, blockDim);
+                          residentBlkNum, stream, blockDim, channelsPerCore);
 }
 
 void OpsScatterSubmit(uint64_t srcKv, uint64_t srcBlkList, uint64_t dstBlkList, uint64_t rmtMultiChannels,
@@ -498,11 +520,11 @@ PYBIND11_MODULE(_dsa_rmt, m)
     m.doc() = "dsa_rmt: per-core channel link + gather/scatter remote-memory operators";
     // 建链
     m.def("init", &CliInit, py::arg("device_id"), py::arg("rootinfo") = "/etc/hccl_rootinfo.json",
-          py::arg("acl_lib") = "libascendcl.so", py::arg("hcomm_lib") = "libhcomm.so", py::arg("n_cores") = 1);
+          py::arg("acl_lib") = "libascendcl.so", py::arg("hcomm_lib") = "libhcomm.so", py::arg("n_cores") = 1,
+          py::arg("channels_per_core") = 1);
     m.def("local_desc", &CliLocalDesc);
     m.def("mem_reg", &CliMemReg, py::arg("addr"), py::arg("size"), py::arg("tag") = "dsa_rmt_hbm");
-    m.def("link", &CliLink, py::arg("server_ip"), py::arg("server_port"),
-          py::arg("channels_per_core") = 1);
+    m.def("link", &CliLink, py::arg("server_ip"), py::arg("server_port"));
     m.def("destroy_link", &CliDestroyLink);
     // 算子
     m.def("ops_init", &OpsInit, py::arg("device_id"), py::arg("fatbin_path"),
@@ -518,9 +540,9 @@ PYBIND11_MODULE(_dsa_rmt, m)
            py::arg("rmt_mc_list"), py::arg("rmt_mc_index"), py::arg("rmt_kv_addr"),
            py::arg("status"), py::arg("workspace"), py::arg("workspace_bytes"), py::arg("num_requests"),
            py::arg("query_count"), py::arg("block_size"), py::arg("kv_dim"), py::arg("kv_elem_size"),
-           py::arg("host_pool_capacity"), py::arg("host_table_width"), py::arg("resident_table_width"),
-           py::arg("host_blk_num"), py::arg("resident_blk_num"), py::arg("stream") = 0,
-           py::arg("block_dim") = 1);
+            py::arg("host_pool_capacity"), py::arg("host_table_width"), py::arg("resident_table_width"),
+            py::arg("host_blk_num"), py::arg("resident_blk_num"), py::arg("stream") = 0,
+            py::arg("block_dim") = 1, py::arg("rmt_channels_per_core") = 1);
     m.def("scatter_submit", &OpsScatterSubmit, py::arg("src_kv"),
           py::arg("src_blk_list"), py::arg("dst_blk_list"), py::arg("rmt_mc_list"),
           py::arg("rmt_mc_index"), py::arg("rmt_kv_addr"),

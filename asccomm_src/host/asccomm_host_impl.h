@@ -40,23 +40,16 @@ typedef struct {
     uint64_t remote_eid_high;
 } multi_channel_remote_info;
 
-// fork(dsa_gather_rmt)：与 common/asccomm_inner_def.h 的 multi_channel_entity 同构
-// 镜像（库内宿主/设备双份定义须手工一致，任何结构改动两份同改 + 断言双钉）——
-// 每核通道句柄槽，offset 24 起，供设备侧多段路由驱动。
+// 与 common/asccomm_inner_def.h 的 multi_channel_entity 双份手工同构定义（库内宿主/
+// 设备各一份）——尺寸断言双钉防两份漂移（历史上发生过半套改动的翻车）。
 typedef struct {
     ChannelHandle channel_handle;
     uint32_t channel_num;
     uint32_t reserved;
     uint64_t remote_info_addr;
-    uint64_t channel_handles[8];
 } multi_channel_entity;
 
-static_assert(sizeof(multi_channel_entity) == 88U, "multi_channel_entity layout must not change");
-static_assert(
-    offsetof(multi_channel_entity, channel_handle) == 0 && offsetof(multi_channel_entity, channel_num) == 8 &&
-        offsetof(multi_channel_entity, reserved) == 12 && offsetof(multi_channel_entity, remote_info_addr) == 16 &&
-        offsetof(multi_channel_entity, channel_handles) == 24,
-    "multi_channel_entity field offsets must not change");
+static_assert(sizeof(multi_channel_entity) == 24U, "multi_channel_entity layout must not change");
 
 typedef struct {
     SqContext sq_context;
@@ -303,13 +296,6 @@ inline int32_t prepare_multi_channel_entity(
     }
 
     entity->channel_handle = channels[0];
-    // fork(dsa_gather_rmt)：全量镜像通道句柄进扩展槽（设备侧多段路由驱动用；
-    // 槽上限 8——channel_num 超出部分不进槽，未用槽保持清零）
-    const uint32_t handle_slot_cnt =
-        (uint32_t)(sizeof(entity->channel_handles) / sizeof(entity->channel_handles[0]));
-    for (uint32_t i = 0U; i < channel_num && i < handle_slot_cnt; ++i) {
-        entity->channel_handles[i] = channels[i];
-    }
     entity->channel_num = channel_num;
     if (owns_channels != 0) {
         void* owned_channels = (uint8_t*)channel_infos + (size_t)channel_num * sizeof(multi_channel_remote_info);

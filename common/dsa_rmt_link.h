@@ -4,10 +4,11 @@
  * 建链配方与启动握手协议（client ext 与 server 共用，单对拓扑）。
  *
  * 配方（两侧对称公式生成，无需带外交换端口/名字）：
- *   - 两侧各建 nCores 个同 EID 独立 endpoint：ep[g]（Jetty/SQ 随 endpoint 隔离）；
- *   - 每核建 nChPerCore 条通道（1..DSA_RMT_MAX_CH_PER_CORE，多段路由）：通道 (g,n)
- *     = server.ep[g] ↔ client.ep[g]，port = portBase + g*nChPerCore + n，role 固定
- *     （server=SERVER 监听 / client=CLIENT 连接）；
+ *   - 两侧各建 nCores×nChPerCore 个同 EID 独立 endpoint（平铺 idx = g*nCh+n；
+ *     Jetty/SQ 随 endpoint 隔离——每 endpoint 只能兑现一条通道，实测同 endpoint
+ *     多通道建链网络层崩溃）；
+ *   - 每 (g,n) 建一条通道：server.ep(idx) ↔ client.ep(idx)，port =
+ *     portBase + g*nChPerCore + n，role 固定（server=SERVER 监听 / client=CLIENT 连接）；
  *   - 通道名 = tag（nCores==1 且 nChPerCore==1）或 tag_c<g>（仅多核）或
  *     tag_c<g>_<n>（多段；规避通信库同名通道 ret=9）；
  *   - 内存注册对称：两侧各在 ep[g] 上注册 1 块内存（exchangeAllMems 握手要求

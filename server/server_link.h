@@ -3,11 +3,12 @@
  * DSA remote-memory operators is licensed under Mulan PSL v2.
  * 远端内存 peer 的建链服务（server 侧，单对拓扑）：
  *   - 常驻一段 HBM 注册内存（aclrtMalloc，2MB 对齐）；
- *   - 每个客户端会话按 Hello.nCores 建 per-core endpoint（同 EID），把段在各
- *     ep[g] 上各注册一次（与 client 的逐核注册对称——exchangeAllMems 握手
- *     要求两侧注册计数相等），并逐核导入 client 池 desc；
- *   - 逐核建 SERVER 角色通道（每核 Hello.nChPerCore 条：port = portBase +
- *     g*nCh + n，名 = tag[_c<g>[_<n>]]，与 client 侧对称公式一致）；单线程驱动
+ *   - 每个客户端会话按 Hello.nCores×nChPerCore 建 endpoint（同 EID，平铺 idx
+ *     = g*nCh+n——Plan B：每 endpoint 恰一通道，Jetty 随 endpoint 隔离），把段在
+ *     各 ep 上各注册一次（与 client 逐 endpoint 注册对称——exchangeAllMems 握手
+ *     要求两侧注册计数相等），并逐 ep 导入 client 池 desc；
+ *   - 每 (g,n) 建一条 SERVER 角色通道（count=1，port = portBase + g*nCh + n，
+ *     名 = tag[_c<g>[_<n>]]，与 client 侧对称公式一致）；单线程驱动
  *     GetStatus 轮询（建链状态机推进器）；
  *   - 会话由握手 TCP 连接的生命周期承载：EOF 即会话结束，逆序销毁后接受下一个。
  */
@@ -28,15 +29,15 @@
 namespace dsa_rmt {
 
 constexpr uint32_t SERVER_MAX_CORES = DSA_RMT_MAX_CORES;
-constexpr uint32_t SERVER_MAX_CHANNELS = DSA_RMT_MAX_CORES * DSA_RMT_MAX_CH_PER_CORE;  // 核×每核通道
+constexpr uint32_t SERVER_MAX_ENDPOINTS = DSA_RMT_MAX_CORES * DSA_RMT_MAX_CH_PER_CORE;  // 核×每核 endpoint
 
 // 单个客户端会话（一个握手连接的生命周期）
 struct ServerSession {
     uint32_t nCores = 0;
-    uint32_t nCh = 1;                                              // 每核通道数（Hello.nChPerCore）
-    EndpointHandle endpoints[SERVER_MAX_CORES]{};                  // ep[g]（会话级）
-    HcommMemHandle memHandles[SERVER_MAX_CORES]{};                 // 段在各 ep[g] 上的注册句柄
-    ChannelHandle channels[SERVER_MAX_CHANNELS]{};                 // 通道 (g,n)：idx = g*nCh + n（SERVER 角色）
+    uint32_t nCh = 1;                                              // 每核 endpoint/通道数（Hello.nChPerCore）
+    EndpointHandle endpoints[SERVER_MAX_ENDPOINTS]{};              // ep(g,n)：idx = g*nCh + n（会话级）
+    HcommMemHandle memHandles[SERVER_MAX_ENDPOINTS]{};             // 段在各 ep(g,n) 上的注册句柄
+    ChannelHandle channels[SERVER_MAX_ENDPOINTS]{};                // 通道 (g,n)：idx = g*nCh + n（SERVER 角色）
     bool remoteImported = false;                                   // client 池 desc 已逐核导入
     std::vector<uint8_t> peerMemDesc;                              // Unimport 用副本
     std::atomic<bool> released{false};                             // 驱动线程退出标志

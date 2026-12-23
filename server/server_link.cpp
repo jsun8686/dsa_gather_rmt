@@ -203,38 +203,40 @@ int RmtServerLink::AllocSeg(uint64_t sizeBytes)
 
 int RmtServerLink::BuildSessionEndpoints(ServerSession &s, const DsaRmtHello &hello)
 {
-    for (uint32_t g = 0; g < s.nCores; ++g) {
-        HcommResult ret = fnEndpointCreate(&localDesc_, &s.endpoints[g]);
-        if (ret != 0 || s.endpoints[g] == nullptr) {
-            printf("[server][ERROR] EndpointCreate(core %u) ret=%d\n", g, ret);
+    // Plan B：每 (g,n) 一 endpoint（平铺 idx = g*nCh+n；与 client init 期拓扑对称）
+    const uint32_t epTotal = s.nCores * s.nCh;
+    for (uint32_t i = 0; i < epTotal; ++i) {
+        HcommResult ret = fnEndpointCreate(&localDesc_, &s.endpoints[i]);
+        if (ret != 0 || s.endpoints[i] == nullptr) {
+            printf("[server][ERROR] EndpointCreate(ep %u) ret=%d\n", i, ret);
             return -1;
         }
     }
-    // 段在各 ep[g] 上各注册一次（与 client 逐核注册对称——握手计数相等契约）
+    // 段在各 ep 上各注册一次（与 client 逐 endpoint 注册对称——握手计数相等契约）
     char memTag[64];
     (void)snprintf(memTag, sizeof(memTag), "%s_seg", tag_.c_str());
     CommMem mem{};
     mem.type = COMM_MEM_TYPE_DEVICE;
     mem.addr = reinterpret_cast<void *>(segBase_);
     mem.size = segSize_;
-    for (uint32_t g = 0; g < s.nCores; ++g) {
-        HcommResult ret = fnMemReg(s.endpoints[g], memTag, &mem, &s.memHandles[g]);
-        if (ret != 0 || s.memHandles[g] == nullptr) {
-            printf("[server][ERROR] MemReg(core %u) ret=%d\n", g, ret);
+    for (uint32_t i = 0; i < epTotal; ++i) {
+        HcommResult ret = fnMemReg(s.endpoints[i], memTag, &mem, &s.memHandles[i]);
+        if (ret != 0 || s.memHandles[i] == nullptr) {
+            printf("[server][ERROR] MemReg(ep %u) ret=%d\n", i, ret);
             return -1;
         }
         void *desc = nullptr;
         uint32_t descLen = 0;
-        ret = fnMemExport(s.endpoints[g], s.memHandles[g], &desc, &descLen);
+        ret = fnMemExport(s.endpoints[i], s.memHandles[i], &desc, &descLen);
         if (ret != 0 || desc == nullptr || descLen == 0 || descLen > DSA_RMT_MEM_DESC_MAX) {
-            printf("[server][ERROR] MemExport(core %u) ret=%d descLen=%u\n", g, ret, descLen);
+            printf("[server][ERROR] MemExport(ep %u) ret=%d descLen=%u\n", i, ret, descLen);
             return -1;
         }
-        if (g == 0) {
+        if (i == 0) {
             memDesc_.assign(static_cast<uint8_t *>(desc), static_cast<uint8_t *>(desc) + descLen);
             memDescLen_ = descLen;
         } else if (descLen != memDescLen_) {
-            printf("[server][ERROR] mem desc len differs across cores: g0=%u g%u=%u\n", memDescLen_, g, descLen);
+            printf("[server][ERROR] mem desc len differs across endpoints: i0=%u i%u=%u\n", memDescLen_, i, descLen);
             return -1;
         }
     }
@@ -243,17 +245,18 @@ int RmtServerLink::BuildSessionEndpoints(ServerSession &s, const DsaRmtHello &he
         printf("[server][ERROR] hello memDescLen invalid: %u\n", hello.memDescLen);
         return -1;
     }
-    for (uint32_t g = 0; g < s.nCores; ++g) {
+    for (uint32_t i = 0; i < epTotal; ++i) {
         CommMem remote{};
-        HcommResult ret = fnMemImport(s.endpoints[g], hello.memDesc, hello.memDescLen, &remote);
+        HcommResult ret = fnMemImport(s.endpoints[i], hello.memDesc, hello.memDescLen, &remote);
         if (ret != 0) {
-            printf("[server][ERROR] MemImport(core %u) ret=%d\n", g, ret);
+            printf("[server][ERROR] MemImport(ep %u) ret=%d\n", i, ret);
             return -1;
         }
     }
     s.remoteImported = true;
     s.peerMemDesc.assign(hello.memDesc, hello.memDesc + hello.memDescLen);
-    printf("[server] session endpoints ok, cores=%u (per-core reg+import symmetric)\n", s.nCores);
+    printf("[server] session endpoints ok, cores=%u ch/core=%u (per-endpoint reg+import symmetric)\n", s.nCores,
+           s.nCh);
     return 0;
 }
 
@@ -262,42 +265,41 @@ int RmtServerLink::BuildSessionChannels(ServerSession &s, const DsaRmtHello &hel
     const EndpointDesc *peerDesc = reinterpret_cast<const EndpointDesc *>(hello.epDesc);
     const uint32_t nCh = s.nCh;
     for (uint32_t g = 0; g < s.nCores; ++g) {
-        // 每核 nCh 条通道：descs[n] 各带独立 port（base+g*nCh+n）与对称名
-        HcommChannelDesc descs[DSA_RMT_MAX_CH_PER_CORE]{};
-        std::string names[DSA_RMT_MAX_CH_PER_CORE];
         for (uint32_t n = 0; n < nCh; ++n) {
-            if (HcommChannelDescInit(&descs[n], 1) != 0) {
+            // Plan B：每 (g,n) 一 endpoint 一通道（count=1——Jetty 随 endpoint 隔离，
+            // 同 endpoint 多通道建链实测崩溃）
+            HcommChannelDesc desc{};
+            if (HcommChannelDescInit(&desc, 1) != 0) {
                 printf("[server][ERROR] HcommChannelDescInit failed\n");
                 return -1;
             }
-            descs[n].remoteEndpoint = *peerDesc;
-            descs[n].notifyNum = 1;
-            descs[n].exchangeAllMems = true;  // 每侧单内存，建链时全量交换
-            descs[n].role = HCOMM_SOCKET_ROLE_SERVER;
-            descs[n].port = DsaRmtChannelPort(portBase_, g, n, nCh);  // 两侧对称公式
-            descs[n].qos = 0;
-            names[n] = ChannelName(tag_, s.nCores, nCh, g, n);  // 两侧对称命名
-            descs[n].channelName = const_cast<char *>(names[n].c_str());
-        }
+            desc.remoteEndpoint = *peerDesc;
+            desc.notifyNum = 1;
+            desc.exchangeAllMems = true;  // 每侧单内存，建链时全量交换
+            desc.role = HCOMM_SOCKET_ROLE_SERVER;
+            desc.port = DsaRmtChannelPort(portBase_, g, n, nCh);  // 两侧对称公式
+            desc.qos = 0;
+            const std::string name = ChannelName(tag_, s.nCores, nCh, g, n);  // 两侧对称命名
+            desc.channelName = const_cast<char *>(name.c_str());
 
-        HcommResult ret = 0;
-        for (int attempt = 0; attempt < 3; ++attempt) {  // 端口残留退避重试
-            for (uint32_t n = 0; n < nCh; ++n) {
-                s.channels[g * nCh + n] = 0;
+            const uint32_t idx = g * nCh + n;
+            HcommResult ret = 0;
+            for (int attempt = 0; attempt < 3; ++attempt) {  // 端口残留退避重试
+                s.channels[idx] = 0;
+                ret = fnChannelCreate(s.endpoints[idx], COMM_ENGINE_AIV, &desc, 1, &s.channels[idx]);
+                printf("[server] %s ChannelCreate(ep=%u port=%u name=%s) ret=%d attempt=%d\n", TsNow(), idx,
+                       desc.port, name.c_str(), ret, attempt);
+                if (ret == 0) {
+                    break;
+                }
+                if (attempt < 2) {
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                }
             }
-            ret = fnChannelCreate(s.endpoints[g], COMM_ENGINE_AIV, descs, nCh, &s.channels[g * nCh]);
-            printf("[server] %s ChannelCreate(g=%u ch=%u port=%u..%u name=%s) ret=%d attempt=%d\n", TsNow(), g, nCh,
-                   descs[0].port, descs[nCh - 1].port, names[0].c_str(), ret, attempt);
-            if (ret == 0) {
-                break;
+            if (ret != 0) {
+                printf("[server][ERROR] ChannelCreate(ep=%u) failed, ret=%d\n", idx, ret);
+                return -1;
             }
-            if (attempt < 2) {
-                std::this_thread::sleep_for(std::chrono::seconds(1));
-            }
-        }
-        if (ret != 0) {
-            printf("[server][ERROR] ChannelCreate(g=%u) failed, ret=%d\n", g, ret);
-            return -1;
         }
     }
     return 0;
@@ -322,16 +324,17 @@ void RmtServerLink::DestroySession(ServerSession &s)
         (void)fnMemUnimport(s.endpoints[0], s.peerMemDesc.data(), static_cast<uint32_t>(s.peerMemDesc.size()));
         s.remoteImported = false;
     }
-    for (uint32_t g = 0; g < s.nCores; ++g) {
-        if (s.memHandles[g] != nullptr && s.endpoints[g] != nullptr) {
-            (void)fnMemUnreg(s.endpoints[g], s.memHandles[g]);
-            s.memHandles[g] = nullptr;
+    const uint32_t epTotal = s.nCores * s.nCh;
+    for (uint32_t i = 0; i < epTotal; ++i) {
+        if (s.memHandles[i] != nullptr && s.endpoints[i] != nullptr) {
+            (void)fnMemUnreg(s.endpoints[i], s.memHandles[i]);
+            s.memHandles[i] = nullptr;
         }
     }
-    for (uint32_t g = 0; g < s.nCores; ++g) {
-        if (s.endpoints[g] != nullptr) {
-            (void)fnEndpointDestroy(s.endpoints[g]);
-            s.endpoints[g] = nullptr;
+    for (uint32_t i = 0; i < epTotal; ++i) {
+        if (s.endpoints[i] != nullptr) {
+            (void)fnEndpointDestroy(s.endpoints[i]);
+            s.endpoints[i] = nullptr;
         }
     }
     s.nCores = 0;
@@ -402,8 +405,8 @@ int RmtServerLink::ServeSession(int connFd)
             if (fnSetDevice != nullptr) {
                 (void)fnSetDevice(deviceId_);  // 线程私有 device 上下文
             }
-            std::array<int32_t, SERVER_MAX_CHANNELS> statuses{};
-            std::array<int32_t, SERVER_MAX_CHANNELS> lastStatuses{};
+            std::array<int32_t, SERVER_MAX_ENDPOINTS> statuses{};
+            std::array<int32_t, SERVER_MAX_ENDPOINTS> lastStatuses{};
             lastStatuses.fill(-99);
             for (int i = 0; i < 120 && !sref->released; ++i) {  // 120s 窗口 @1s
                 const uint32_t n = sref->nCores * sref->nCh;

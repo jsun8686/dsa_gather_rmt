@@ -19,7 +19,8 @@ void GatherSubmit(uint64_t residentKv, uint64_t residentBlockTable, uint64_t hos
                   uint64_t status, uint64_t workspace, uint64_t workspaceBytes, uint32_t numRequests,
                   uint32_t queryCount, uint32_t blockSize, uint32_t kvDim, uint32_t kvElemSize,
                   uint32_t hostPoolCapacity, uint32_t hostTableWidth, uint32_t residentTableWidth,
-                  uint32_t hostBlkNum, uint32_t residentBlkNum, uint64_t stream, uint32_t blockDim);
+                  uint32_t hostBlkNum, uint32_t residentBlkNum, uint64_t stream, uint32_t blockDim,
+                  uint32_t channelsPerCore);
 
 // dsa_scatter_rmt 提交（块表驱动：srcBlkList[i] → dstBlkList[i] 整块写入）
 void ScatterSubmit(uint64_t srcKv, uint64_t srcBlkList, uint64_t dstBlkList, uint64_t rmtMultiChannels,

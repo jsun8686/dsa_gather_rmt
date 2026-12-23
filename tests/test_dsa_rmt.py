@@ -194,7 +194,7 @@ def run_point(bd, case, server_ip, server_port, device, fatbin, mode, repeat, ch
             return npu_dsa_gather_rmt_submit(
                 kv4, case["res_tbl"], case["host_tbl"], case["pool_idx"], case["topk"],
                 case["slots"], case["mask"], BLOCK_SIZE, bs, pool.mc_table, layout["route"],
-                layout["kv_addr"])
+                layout["kv_addr"], n_channels=pool.channels_per_core)
 
         # eager warmup 首跑（fatbin lazy load 图外纪律）+ round-trip 对拍
         h = submit()
