@@ -200,15 +200,16 @@ def run_point(bd, case, server_ip, server_port, device, fatbin, mode, repeat, ch
         h = submit()
         try:
             torch.npu.synchronize()
+            npu_dsa_gather_rmt_result(h)
         except RuntimeError:
-            # 崩溃取证：状态页飞行记录仪（word0 阶段码/终态，word1 搬运作数）
+            # 崩溃取证：状态页飞行记录仪（w0 终态/w1 作数；w2=make 时刻 context 指针、
+            # w3=失败时刻指针、w4=句柄 rank/size、w5=上下文深度域、w6=预留态/item_bb、
+            # w7=缓存尾）
             from dsa_rmt.ops import _dsa_rmt
             for i in range(bd):
-                w0 = _dsa_rmt.peek_status(h.status_addr + i * 64)
-                w1 = _dsa_rmt.peek_status(h.status_addr + i * 64 + 8)
-                print("[peek] core%d w0=0x%016x w1=0x%016x" % (i, w0, w1))
+                ws = [_dsa_rmt.peek_status(h.status_addr + i * 64 + j * 8) for j in range(8)]
+                print("[peek] core%d %s" % (i, " ".join("w%d=0x%016x" % (j, w) for j, w in enumerate(ws))))
             raise
-        npu_dsa_gather_rmt_result(h)
         n = golden_check(case["host_kv"], case["res_kv"],
                          case["pool_idx"], case["topk"], case["slots"], case["mask"], case["ctx"])
         print("[test] golden PASS (bd=%d records=%d perm=%s)" % (

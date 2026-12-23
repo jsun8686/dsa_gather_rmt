@@ -142,6 +142,12 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
         batches[c] = ac.make_batch_handle(chTbl[c], batchBuf + c * DSA_SIMT_BATCH_CTX_BYTES,
                                           DSA_SIMT_BATCH_CTX_BYTES, group);
     }
+    // 取证（rank0，状态页空闲字 [2..7]——协议只写 [0]/[1]）：w2 = make 时刻 context
+    // 指针基线；w3..w7 由 0x200 失败分支在失败时刻补齐
+    if (rank == 0) {
+        statusSlot[2] = reinterpret_cast<uint64_t>(batches[0].context);
+        asc_threadfence();
+    }
 
     for (uint64_t chunkStart = pairBegin; chunkStart < pairEnd && errCode == 0;) {
         const uint64_t chunkEnd =
@@ -252,8 +258,26 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                 }
                 if (st != 0) {
                     if (rank == 0) {
-                        errState[0] = 0x200 + ((ePairLen >> 32) & 0xFF) +
+                        // 低位字节 = 失败轮次（原 pair 序 mod 256 歧义大，轮号判别力强）
+                        errState[0] = 0x200 + ((base / DSA_SIMT_LANES) & 0xFF) +
                                       (static_cast<uint64_t>(static_cast<uint32_t>(st)) << 16);
+                        // 取证：失败时刻快照。判读基准——w3==w2 且非 0（漂移=V1 存储损坏）；
+                        // w4 高低 32 位应为 {0, 1024}（句柄 rank/size 坏=V1）；w5 应为
+                        // {sqDepth(≈8192), cqDepth}（垃圾=V2 UB 区被覆写）；w6 高位
+                        // 0xffffffff=预留失败常态，低位 item_bb：0=首轮即败，1=先前轮
+                        // 成功后败（界护域）；w7=缓存尾（空间检查数值）
+                        statusSlot[3] = reinterpret_cast<uint64_t>(batches[h].context);
+                        statusSlot[4] = (static_cast<uint64_t>(batches[h].group_rank) << 32) |
+                                        batches[h].group_size;
+                        const __ubuf__ asc::simt::asccomm_simt_batch_static_context *fc =
+                            reinterpret_cast<const __ubuf__ asc::simt::asccomm_simt_batch_static_context *>(
+                                batches[h].context);
+                        statusSlot[5] = (static_cast<uint64_t>(fc->sq_depth) << 32) | fc->cq_depth;
+                        statusSlot[6] = (static_cast<uint64_t>(static_cast<uint32_t>(fc->reservation_status))
+                                         << 32) |
+                                        fc->item_bb;
+                        statusSlot[7] = (static_cast<uint64_t>(fc->cached_sq_tail) << 32) | fc->cached_cq_tail;
+                        asc_threadfence();
                     }
                     failed = true;
                     break;
