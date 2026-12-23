@@ -30,7 +30,8 @@ class RmtPool:
     """远端内存会话（一个 server 会话的 client 侧全生命周期）。"""
 
     def __init__(self, server_ip: str, server_port: int, device_id: int, n_cores: int = 1,
-                 acl_lib: str = "libascendcl.so", hcomm_lib: str = "libhcomm.so",
+                 channels_per_core: int = 1, acl_lib: str = "libascendcl.so",
+                 hcomm_lib: str = "libhcomm.so",
                  rootinfo_path: str = "/etc/hccl_rootinfo.json", timeout_sec: float = 120.0):
         if _dsa_rmt is None:
             raise RuntimeError("dsa_rmt_ext not installed (NPU host only)")
@@ -38,12 +39,13 @@ class RmtPool:
         self.server_port = server_port
         self.device_id = device_id
         self.n_cores = n_cores
+        self.channels_per_core = channels_per_core  # 每核通道数（多段路由，1..8；上层控制）
         self.acl_lib = acl_lib
         self.hcomm_lib = hcomm_lib
         self.rootinfo_path = rootinfo_path
         self.timeout_sec = timeout_sec
-        self.mc = []             # [n_cores] 每核 multi_channel_handle（u64 device 地址）
-        self.mc_table = None     # int64 [n_cores] device 常驻表（内核 rmtMultiChannels）
+        self.mc = []             # [n_cores] 每核 multi_channel_handle（u64 device 地址，每核一实体含 n 条通道）
+        self.mc_table = None     # int64 [n_cores] device 常驻表（内核 rmtMultiChannels，条目 = 实体地址）
         self.seg_base = 0
         self.seg_size = 0
         self.layout = None       # bind_layout 固化的块布局参数（dict）
@@ -57,15 +59,18 @@ class RmtPool:
 
     # ── 生命周期 ────────────────────────────────────────────────────────
     def create(self, hbm_addr: int, hbm_size: int, fatbin_path: str) -> None:
-        """建会话：init → 逐核 mem_reg → link（握手+通道）→ ops_init → 表固化。"""
+        """建会话：init → 逐核 mem_reg → link（握手+每核 n 条通道）→ ops_init → 表固化。"""
         if self._created:
             raise RuntimeError("pool already created")
         if self.n_cores < 1 or self.n_cores > 48:
             raise ValueError("n_cores must be in [1,48], got %d" % self.n_cores)
+        if self.channels_per_core < 1 or self.channels_per_core > 8:
+            raise ValueError("channels_per_core must be in [1,8], got %d" % self.channels_per_core)
         _dsa_rmt.init(self.device_id, self.rootinfo_path, self.acl_lib, self.hcomm_lib, self.n_cores)
         _dsa_rmt.mem_reg(hbm_addr, hbm_size, "dsa_rmt_hbm")
         try:
-            mc, seg_base, seg_size, _port_base, _tag = _dsa_rmt.link(self.server_ip, self.server_port)
+            mc, seg_base, seg_size, _port_base, _tag = _dsa_rmt.link(self.server_ip, self.server_port,
+                                                                     self.channels_per_core)
         except Exception:
             _dsa_rmt.destroy_link()
             raise

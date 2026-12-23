@@ -170,9 +170,9 @@ def median_us(launch, repeat):
     return ts[len(ts) // 2]
 
 
-def run_point(bd, case, server_ip, server_port, device, fatbin, mode, repeat):
+def run_point(bd, case, server_ip, server_port, device, fatbin, mode, repeat, channels_per_core):
     """单 (bd, mode) 点：建池 → 导出 → gather 对拍 → 性能。"""
-    pool = RmtPool(server_ip, server_port, device, n_cores=bd)
+    pool = RmtPool(server_ip, server_port, device, n_cores=bd, channels_per_core=channels_per_core)
     try:
         pool.create(case["hbm"].data_ptr(), case["hbm"].numel() * 2, fatbin)
         case["seg_base"] = pool.seg_base
@@ -238,6 +238,7 @@ def main():
     ap.add_argument("--misses-per-req", type=int, default=64, help="每请求 miss 记录数（均匀散布）")
     ap.add_argument("--perm", action="store_true", help="远端块布局随机洗牌（打散 placement）")
     ap.add_argument("--block-dim", type=int, default=1, help="每进程单值（多 bd 用外层循环独立进程）")
+    ap.add_argument("--channels-per-core", type=int, default=1, help="每核通道数（多段路由，1..8）")
     ap.add_argument("--mode", type=str, default="both", choices=["eager", "graph", "both"])
     ap.add_argument("--repeat", type=int, default=10)
     ap.add_argument("--kv-dim", type=int, default=KV_DIM, help="记录 kv 段元素数（golden 分段偏移基准）")
@@ -267,11 +268,11 @@ def main():
     print("[test] bs=%d query_count=%d key_len=%d misses_per_req=%d → records=%d rec_bytes=%d moved=%.1f MB" % (
         args.bs, args.query_count, args.key_len, args.misses_per_req,
         case["records"], REC_BYTES, moved / 1e6))
-    print("[test] point: block_dim=%d mode=%s repeat=%d perm=%s" % (
-        bd, args.mode, args.repeat, "on" if args.perm else "off"))
+    print("[test] point: block_dim=%d mode=%s repeat=%d perm=%s ch/core=%d" % (
+        bd, args.mode, args.repeat, "on" if args.perm is not None else "off", args.channels_per_core))
 
     res = run_point(bd, case, server_ip, int(server_port), args.device, fatbin, args.mode,
-                    args.repeat)
+                    args.repeat, args.channels_per_core)
     for m, us in res.items():
         bw = moved / (us / 1e6) / 1e9
         print("[perf] bd=%d,%s,%d,%.1f,%.2f,%d,%.1f" % (bd, m, args.repeat, us, bw, case["records"], moved / 1e6))

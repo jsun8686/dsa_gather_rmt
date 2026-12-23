@@ -40,13 +40,16 @@ const char *TsNow()
     return buf;
 }
 
-// 通道名：tag（单核）或 tag_c<g>（多核——规避通信库同名通道创建失败）
-std::string ChannelName(const std::string &tag, uint32_t nCores, uint32_t g)
+// 通道名：与 client 侧同公式（单通道 tag / 多核 tag_c<g> / 多段 tag_c<g>_<n>）
+std::string ChannelName(const std::string &tag, uint32_t nCores, uint32_t nCh, uint32_t g, uint32_t n)
 {
-    if (nCores == 1) {
+    if (nCores == 1 && nCh == 1) {
         return tag;
     }
-    return tag + "_c" + std::to_string(g);
+    if (nCh == 1) {
+        return tag + "_c" + std::to_string(g);
+    }
+    return tag + "_c" + std::to_string(g) + "_" + std::to_string(n);
 }
 
 bool RecvAll(int fd, void *buf, size_t len)
@@ -257,27 +260,34 @@ int RmtServerLink::BuildSessionEndpoints(ServerSession &s, const DsaRmtHello &he
 int RmtServerLink::BuildSessionChannels(ServerSession &s, const DsaRmtHello &hello)
 {
     const EndpointDesc *peerDesc = reinterpret_cast<const EndpointDesc *>(hello.epDesc);
+    const uint32_t nCh = s.nCh;
     for (uint32_t g = 0; g < s.nCores; ++g) {
-        HcommChannelDesc desc{};
-        if (HcommChannelDescInit(&desc, 1) != 0) {
-            printf("[server][ERROR] HcommChannelDescInit failed\n");
-            return -1;
+        // 每核 nCh 条通道：descs[n] 各带独立 port（base+g*nCh+n）与对称名
+        HcommChannelDesc descs[DSA_RMT_MAX_CH_PER_CORE]{};
+        std::string names[DSA_RMT_MAX_CH_PER_CORE];
+        for (uint32_t n = 0; n < nCh; ++n) {
+            if (HcommChannelDescInit(&descs[n], 1) != 0) {
+                printf("[server][ERROR] HcommChannelDescInit failed\n");
+                return -1;
+            }
+            descs[n].remoteEndpoint = *peerDesc;
+            descs[n].notifyNum = 1;
+            descs[n].exchangeAllMems = true;  // 每侧单内存，建链时全量交换
+            descs[n].role = HCOMM_SOCKET_ROLE_SERVER;
+            descs[n].port = DsaRmtChannelPort(portBase_, g, n, nCh);  // 两侧对称公式
+            descs[n].qos = 0;
+            names[n] = ChannelName(tag_, s.nCores, nCh, g, n);  // 两侧对称命名
+            descs[n].channelName = const_cast<char *>(names[n].c_str());
         }
-        desc.remoteEndpoint = *peerDesc;
-        desc.notifyNum = 1;
-        desc.exchangeAllMems = true;  // 每侧单内存，建链时全量交换
-        desc.role = HCOMM_SOCKET_ROLE_SERVER;
-        desc.port = DsaRmtChannelPort(portBase_, g);  // 两侧对称公式：base+g
-        desc.qos = 0;
-        const std::string name = ChannelName(tag_, s.nCores, g);  // 两侧对称命名
-        desc.channelName = const_cast<char *>(name.c_str());
 
         HcommResult ret = 0;
         for (int attempt = 0; attempt < 3; ++attempt) {  // 端口残留退避重试
-            s.channels[g] = 0;
-            ret = fnChannelCreate(s.endpoints[g], COMM_ENGINE_AIV, &desc, 1, &s.channels[g]);
-            printf("[server] %s ChannelCreate(g=%u port=%u name=%s) ret=%d attempt=%d\n", TsNow(), g, desc.port,
-                   name.c_str(), ret, attempt);
+            for (uint32_t n = 0; n < nCh; ++n) {
+                s.channels[g * nCh + n] = 0;
+            }
+            ret = fnChannelCreate(s.endpoints[g], COMM_ENGINE_AIV, descs, nCh, &s.channels[g * nCh]);
+            printf("[server] %s ChannelCreate(g=%u ch=%u port=%u..%u name=%s) ret=%d attempt=%d\n", TsNow(), g, nCh,
+                   descs[0].port, descs[nCh - 1].port, names[0].c_str(), ret, attempt);
             if (ret == 0) {
                 break;
             }
@@ -298,11 +308,14 @@ void RmtServerLink::DestroySession(ServerSession &s)
     s.released = true;  // 驱动线程退出
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     for (uint32_t g = 0; g < s.nCores; ++g) {
-        if (s.channels[g] != 0) {
-            printf("[server] %s ChannelDestroy(g=%u) begin\n", TsNow(), g);
-            (void)fnChannelDestroy(&s.channels[g], 1);
-            printf("[server] %s ChannelDestroy(g=%u) done\n", TsNow(), g);
-            s.channels[g] = 0;
+        for (uint32_t n = 0; n < s.nCh; ++n) {
+            const uint32_t idx = g * s.nCh + n;
+            if (s.channels[idx] != 0) {
+                printf("[server] %s ChannelDestroy(g=%u n=%u) begin\n", TsNow(), g, n);
+                (void)fnChannelDestroy(&s.channels[idx], 1);
+                printf("[server] %s ChannelDestroy(g=%u n=%u) done\n", TsNow(), g, n);
+                s.channels[idx] = 0;
+            }
         }
     }
     if (s.remoteImported) {
@@ -330,6 +343,7 @@ int RmtServerLink::SendWelcome(int connFd, const ServerSession &s) const
     welcome.magic = DSA_RMT_MAGIC;
     welcome.version = DSA_RMT_VERSION;
     welcome.nCores = s.nCores;
+    welcome.nChPerCore = s.nCh;
     welcome.portBase = portBase_;
     welcome.segBase = segBase_;
     welcome.segSize = segSize_;
@@ -353,9 +367,10 @@ int RmtServerLink::ServeSession(int connFd)
         return -1;
     }
     if (hello.magic != DSA_RMT_MAGIC || hello.version != DSA_RMT_VERSION ||
-        hello.nCores == 0 || hello.nCores > SERVER_MAX_CORES) {
-        printf("[server][ERROR] invalid hello: magic=0x%x version=%u nCores=%u\n", hello.magic, hello.version,
-               hello.nCores);
+        hello.nCores == 0 || hello.nCores > SERVER_MAX_CORES ||
+        hello.nChPerCore == 0 || hello.nChPerCore > DSA_RMT_MAX_CH_PER_CORE) {
+        printf("[server][ERROR] invalid hello: magic=0x%x version=%u nCores=%u nChPerCore=%u\n", hello.magic,
+               hello.version, hello.nCores, hello.nChPerCore);
         return -1;
     }
     if (hello.memDescLen == 0 || hello.memDescLen > DSA_RMT_MEM_DESC_MAX) {
@@ -365,7 +380,8 @@ int RmtServerLink::ServeSession(int connFd)
 
     auto session = std::make_shared<ServerSession>();
     session->nCores = hello.nCores;
-    printf("[server] %s session begin, cores=%u\n", TsNow(), hello.nCores);
+    session->nCh = hello.nChPerCore;
+    printf("[server] %s session begin, cores=%u ch/core=%u\n", TsNow(), hello.nCores, hello.nChPerCore);
     if (BuildSessionEndpoints(*session, hello) != 0) {
         DestroySession(*session);
         return -1;
@@ -386,11 +402,11 @@ int RmtServerLink::ServeSession(int connFd)
             if (fnSetDevice != nullptr) {
                 (void)fnSetDevice(deviceId_);  // 线程私有 device 上下文
             }
-            std::array<int32_t, SERVER_MAX_CORES> statuses{};
-            std::array<int32_t, SERVER_MAX_CORES> lastStatuses{};
+            std::array<int32_t, SERVER_MAX_CHANNELS> statuses{};
+            std::array<int32_t, SERVER_MAX_CHANNELS> lastStatuses{};
             lastStatuses.fill(-99);
             for (int i = 0; i < 120 && !sref->released; ++i) {  // 120s 窗口 @1s
-                const uint32_t n = sref->nCores;
+                const uint32_t n = sref->nCores * sref->nCh;
                 const int r = fnChannelGetStatus(sref->channels, n, statuses.data());
                 bool anyFlip = false;
                 bool allReady = true;

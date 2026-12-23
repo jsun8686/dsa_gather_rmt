@@ -374,12 +374,17 @@ typedef struct {
     uint32_t channel_num;
     uint32_t reserved;
     uint64_t remote_info_addr;
+    // fork(dsa_gather_rmt)：每核通道句柄槽（多段路由，设备侧驱动用）。基础 24B 字段
+    // 偏移不变——库内既有消费者（AIV multi-batch 等）只读 offset 0/8/16，追加式扩展
+    // 无 ABI 破坏；host 侧填充镜像 channel_handles[i]=channels[i]（i<槽上限，超出不进槽）。
+    uint64_t channel_handles[8];
 } multi_channel_entity;
 
-static_assert(sizeof(multi_channel_entity) == 24U, "multi_channel_entity layout must not change");
+static_assert(sizeof(multi_channel_entity) == 88U, "multi_channel_entity layout must not change");
 static_assert(
     offsetof(multi_channel_entity, channel_handle) == 0 && offsetof(multi_channel_entity, channel_num) == 8 &&
-        offsetof(multi_channel_entity, reserved) == 12 && offsetof(multi_channel_entity, remote_info_addr) == 16,
+        offsetof(multi_channel_entity, reserved) == 12 && offsetof(multi_channel_entity, remote_info_addr) == 16 &&
+        offsetof(multi_channel_entity, channel_handles) == 24,
     "multi_channel_entity field offsets must not change");
 
 typedef struct {

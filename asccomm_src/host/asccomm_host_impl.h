@@ -292,6 +292,13 @@ inline int32_t prepare_multi_channel_entity(
     }
 
     entity->channel_handle = channels[0];
+    // fork(dsa_gather_rmt)：全量镜像通道句柄进扩展槽（设备侧多段路由驱动用；
+    // 槽上限 8——channel_num 超出部分不进槽，未用槽保持清零）
+    const uint32_t handle_slot_cnt =
+        (uint32_t)(sizeof(entity->channel_handles) / sizeof(entity->channel_handles[0]));
+    for (uint32_t i = 0U; i < channel_num && i < handle_slot_cnt; ++i) {
+        entity->channel_handles[i] = channels[i];
+    }
     entity->channel_num = channel_num;
     if (owns_channels != 0) {
         void* owned_channels = (uint8_t*)channel_infos + (size_t)channel_num * sizeof(multi_channel_remote_info);
