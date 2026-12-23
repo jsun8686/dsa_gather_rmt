@@ -269,7 +269,7 @@ def main():
         args.bs, args.query_count, args.key_len, args.misses_per_req,
         case["records"], REC_BYTES, moved / 1e6))
     print("[test] point: block_dim=%d mode=%s repeat=%d perm=%s ch/core=%d" % (
-        bd, args.mode, args.repeat, "on" if args.perm is not None else "off", args.channels_per_core))
+        bd, args.mode, args.repeat, "on" if case["perm"] is not None else "off", args.channels_per_core))
 
     res = run_point(bd, case, server_ip, int(server_port), args.device, fatbin, args.mode,
                     args.repeat, args.channels_per_core)

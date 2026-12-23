@@ -40,12 +40,23 @@ typedef struct {
     uint64_t remote_eid_high;
 } multi_channel_remote_info;
 
+// fork(dsa_gather_rmt)：与 common/asccomm_inner_def.h 的 multi_channel_entity 同构
+// 镜像（库内宿主/设备双份定义须手工一致，任何结构改动两份同改 + 断言双钉）——
+// 每核通道句柄槽，offset 24 起，供设备侧多段路由驱动。
 typedef struct {
     ChannelHandle channel_handle;
     uint32_t channel_num;
     uint32_t reserved;
     uint64_t remote_info_addr;
+    uint64_t channel_handles[8];
 } multi_channel_entity;
+
+static_assert(sizeof(multi_channel_entity) == 88U, "multi_channel_entity layout must not change");
+static_assert(
+    offsetof(multi_channel_entity, channel_handle) == 0 && offsetof(multi_channel_entity, channel_num) == 8 &&
+        offsetof(multi_channel_entity, reserved) == 12 && offsetof(multi_channel_entity, remote_info_addr) == 16 &&
+        offsetof(multi_channel_entity, channel_handles) == 24,
+    "multi_channel_entity field offsets must not change");
 
 typedef struct {
     SqContext sq_context;
