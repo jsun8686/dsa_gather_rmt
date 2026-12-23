@@ -555,6 +555,8 @@ int main(int argc, char **argv)
                                (unsigned long long)status[25], static_cast<uint32_t>(status[26]),
                                static_cast<uint32_t>(status[27]), (unsigned long long)status[28],
                                static_cast<uint32_t>(status[29]));
+                        printf("[wp] reserve last: headRd=0x%016llx tailRd=0x%x（跨批计数器原始读回）\n",
+                               (unsigned long long)status[38], static_cast<uint32_t>(status[39]));
                         // ── 内核侧回读判读（host D2H 对设备内部 VA 无效——207000 教训，回读由内核完成）──
                         const uint32_t lastHead0 = static_cast<uint32_t>(status[27]);
                         const uint64_t expWinW0 = status[28];

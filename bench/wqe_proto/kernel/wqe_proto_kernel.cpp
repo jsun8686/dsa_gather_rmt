@@ -55,13 +55,30 @@ inline __aicore__ uint64_t WpAdvanceHead(uint64_t v, uint32_t bbCnt, uint32_t cq
     return static_cast<uint64_t>(nextHead) | (static_cast<uint64_t>(nextCnt) << 32U);
 }
 
-// SQ 空间预留（asccomm_simt_try_reserve 镜像：单生产者 RMW + 模算术空闲检查）
-inline __aicore__ bool WpTryReserve(volatile uint64_t *headAddr, volatile uint32_t *tailAddr, uint32_t sqDepth,
-                                    uint32_t bbCnt, uint32_t cqeCnt, uint64_t &headVal)
+// 读前失效覆盖 addr 的缓存行（SIMT has_batch_sq_space:411 的 asc_dcci_single 语义镜像；
+// 经典内核用 DataCacheCleanAndInvalid 单行形式——计数器区（0x12 族）可能被引擎侧推进，
+// 跨批读前必须失效——批 2 停摆的头号嫌疑）
+inline __aicore__ void WpDcciRefresh(uint64_t addr)
 {
+    GlobalTensor<uint8_t> t;
+    t.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(addr & ~63ULL), 1);
+    DataCacheCleanAndInvalid<uint8_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(t[0]);
+}
+
+// SQ 空间预留（asccomm_simt_try_reserve 镜像 + 读前 dcci + 原始读回诊断导出）
+inline __aicore__ bool WpTryReserve(uint64_t headAddrVal, uint32_t tailAddrVal, uint32_t sqDepth,
+                                    uint32_t bbCnt, uint32_t cqeCnt, uint64_t &headVal, uint64_t &dbgHeadRd,
+                                    uint32_t &dbgTailRd)
+{
+    WpDcciRefresh(headAddrVal);
+    WpDcciRefresh(tailAddrVal);
+    volatile uint64_t *headAddr = reinterpret_cast<volatile uint64_t *>(headAddrVal);
+    volatile uint32_t *tailAddr = reinterpret_cast<volatile uint32_t *>(tailAddrVal);
     headVal = *headAddr;
+    dbgHeadRd = headVal;
     const uint32_t curHead = WpHeadIdx(headVal);
     const uint32_t used = curHead - *tailAddr;
+    dbgTailRd = *tailAddr;
     if (used > sqDepth || bbCnt > sqDepth - used) {
         return false;
     }
@@ -168,8 +185,10 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         __gm__ asc::CqContext *cqCtx = reinterpret_cast<__gm__ asc::CqContext *>(ent->cqContextAddr);
         __gm__ asc::RegedBufferEntity *rbuf = reinterpret_cast<__gm__ asc::RegedBufferEntity *>(ent->remoteBufferAddr);
         const uint64_t sqVa = sqCtx->contextInfo.ubJfs.sqVa;
-        volatile uint64_t *headAddr = reinterpret_cast<volatile uint64_t *>(sqCtx->contextInfo.ubJfs.headAddr);
-        volatile uint32_t *tailAddr = reinterpret_cast<volatile uint32_t *>(sqCtx->contextInfo.ubJfs.tailAddr);
+        const uint64_t headAddrVal = sqCtx->contextInfo.ubJfs.headAddr;   // 0x12 计数器族
+        const uint32_t tailAddrVal = static_cast<uint32_t>(sqCtx->contextInfo.ubJfs.tailAddr);
+        volatile uint64_t *headAddr = reinterpret_cast<volatile uint64_t *>(headAddrVal);
+        volatile uint32_t *tailAddr = reinterpret_cast<volatile uint32_t *>(tailAddrVal);
         const uint64_t dbVa = sqCtx->contextInfo.ubJfs.dbVa;
         const uint32_t wqeSize = sqCtx->contextInfo.ubJfs.wqeSize;
         const uint32_t sqDepth = sqCtx->contextInfo.ubJfs.sqDepth;
@@ -211,7 +230,11 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         int64_t cConstr = 0, cShip = 0, cBell = 0, cPoll = 0, cLoop = 0;
         uint64_t postedCqe = 0;
         uint64_t doneBatches = 0;
+        // 计数器初读（dcci 刷新后读——0x12 族读纪律）
+        WpDcciRefresh(headAddrVal);
+        WpDcciRefresh(tailAddrVal);
         uint32_t sqTail = *tailAddr;
+        WpDcciRefresh(cqCtx->contextInfo.ubJfc.tailAddr);
         uint32_t cqConsume = *cqTailAddr;
         // 取证现场（末次批）：host 据此判读 + 内核侧回读（MTE3 落地判别）
         uint64_t lastHeadVal = 0;
@@ -224,6 +247,8 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         uint64_t rbWinW0 = 0;
         uint64_t rbWinW1 = 0;
         uint64_t expRingW0 = 0;
+        uint64_t dbgHeadRd = 0;   // 末次 reserve 的 head 计数器原始读回（跨批记账诊断）
+        uint32_t dbgTailRd = 0;   // 末次 reserve 的 tail 计数器原始读回
         const uint32_t sqMask = sqDepth - 1U;
         const uint32_t cqMask = cqDepth - 1U;
         uint64_t forensic = 0;
@@ -305,7 +330,8 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
                 // ── 预留（失败 → 先回收未决 CQE 再重试，镜像 reserve_post 逐 CQE 释放）──
                 bool reserved = false;
                 for (uint32_t guard = 0; guard < 1024 && ret == 0; ++guard) {
-                    reserved = WpTryReserve(headAddr, tailAddr, sqDepth, nReg + 2U, chunk, headVal);
+                    reserved = WpTryReserve(headAddrVal, tailAddrVal, sqDepth, nReg + 2U, chunk, headVal, dbgHeadRd,
+                                            dbgTailRd);
                     if (reserved) {
                         break;
                     }
@@ -510,8 +536,8 @@ extern "C" __global__ __aicore__ void wqe_proto(uint64_t channel, uint64_t local
         st(35) = rbWinW1;
         st(36) = expRingW0;  // 环首 WQE word0 期望（内核侧实际构造值）
         st(37) = bellMode;
-        st(38) = 0;
-        st(39) = 0;
+        st(38) = dbgHeadRd;  // 末次 reserve 的 head 计数器原始读回（批 2 停摆诊断）
+        st(39) = static_cast<uint64_t>(dbgTailRd);  // 末次 reserve 的 tail 计数器原始读回
         WpFlushStatus(st, stGm);
     }
     WpKernelEpilogue();
