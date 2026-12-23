@@ -407,10 +407,12 @@ __simt_callee__ inline uint32_t asccomm_simt_batch_total_bb(uint32_t group_size,
 
 // Check capacity at the private producer cursor without publishing it. The cached tail is sufficient on the
 // normal path; it is refreshed from GM only when the cached free range has been exhausted.
+// item_cnt is the round's total WQE count: the single-lane and pre-check paths pass group_size,
+// the K-deepened collective plan passes group_size * wqes_per_lane (fork: dsa_gather_rmt).
 __simt_callee__ inline bool asccomm_simt_has_batch_sq_space(
-    __ubuf__ asccomm_simt_batch_static_context* context, uint64_t head_val, uint32_t item_bb)
+    __ubuf__ asccomm_simt_batch_static_context* context, uint64_t head_val, uint32_t item_bb, uint32_t item_cnt)
 {
-    const uint32_t total_bb = asccomm_simt_batch_total_bb(context->group_size, item_bb);
+    const uint32_t total_bb = asccomm_simt_batch_total_bb(item_cnt, item_bb);
     const uint32_t head = asccomm_simt_head_idx(head_val);
     uint32_t used_bb = head - context->cached_sq_tail;
     if (used_bb > context->sq_depth || total_bb > context->sq_depth - used_bb) {
@@ -430,7 +432,8 @@ __simt_callee__ inline bool asccomm_simt_plan_batch_from_head(
         context->reservation_status = ASCCOMM_FAILED;
         return false;
     }
-    const bool has_space = asccomm_simt_has_batch_sq_space(context, head_val, planned_item_bb);
+    const bool has_space = asccomm_simt_has_batch_sq_space(
+        context, head_val, planned_item_bb, context->group_size);
     context->reserved_head = head_val;
     context->reservation_status = has_space ? ASCCOMM_SUCCESS : ASCCOMM_FAILED;
     return has_space;
@@ -834,12 +837,18 @@ __simt_callee__ inline void asccomm_simt_emit_final_batch_wqe(
 }
 
 // Preserve any successfully appended rounds if the next round cannot be reserved.
-template <typename post_desc>
+// fork(dsa_gather_rmt): wqes_per_lane deepens the round -- each lane emits wqes_per_lane WQEs
+// from one plan, so the per-round fixed costs (plan, barriers, doorbell, volatile reads) amortize
+// over group_size * wqes_per_lane WQEs while the reservation math keeps the same invariants:
+// the round's SQ span is batch_total_bb(group_size * wqes_per_lane, item_bb) and the CQE count
+// still advances by exactly one boundary CQE per round.
+template <typename post_desc, uint32_t wqes_per_lane = 1U>
 __simt_callee__ inline void asccomm_simt_plan_group_batch_append(__ubuf__ asccomm_simt_batch_static_context* context)
 {
     context->reservation_status = ASCCOMM_FAILED;
+    const uint32_t item_cnt = context->group_size * wqes_per_lane;
     if ((context->item_bb != 0U && context->item_bb != post_desc::bb_cnt) ||
-        !asccomm_simt_has_batch_sq_space(context, context->reserved_head, post_desc::bb_cnt) ||
+        !asccomm_simt_has_batch_sq_space(context, context->reserved_head, post_desc::bb_cnt, item_cnt) ||
         !asccomm_simt_has_batch_cq_space(context)) {
         return;
     }
@@ -849,7 +858,7 @@ __simt_callee__ inline void asccomm_simt_plan_group_batch_append(__ubuf__ asccom
     // fork(dsa_gather_rmt): 边界 CQE 模式——CQE 计数每轮 +1（publisher 的边界 CQE），
     // 原为 +group_size；配合 emit 侧非 publisher 清 cqe 位，完成面计数严格一致。
     context->reserved_head = asccomm_simt_advance_head(
-        context->reserved_head, asccomm_simt_batch_total_bb(context->group_size, context->item_bb), 1U);
+        context->reserved_head, asccomm_simt_batch_total_bb(item_cnt, context->item_bb), 1U);
     context->reservation_status = ASCCOMM_SUCCESS;
 }
 
@@ -914,6 +923,95 @@ __simt_callee__ inline int32_t asccomm_simt_append_final_batch_wqe(
     const int32_t status = asccomm_simt_append_planned_batch_wqe<true>(context, rank, size, desc);
     group.sync();
     return status;
+}
+
+// fork(dsa_gather_rmt): K 加深（每 lane 每轮连续 wqes_per_lane 条 WQE）。发射数据按值传入
+// （__simt_callee__ 内联下常驻寄存器，无地址空间/指针限定问题）。轮内槽位连续：
+// cur_head = round_start + (rank*wqes_per_lane + k)*item_bb；轮末 WQE（末 lane 的第
+// wqes_per_lane 条）独占 publisher 语义（2 SGE + 边界 CQE + DWQE 镜像），其余 WQE 单
+// SGE 清 CQE 位——k < wqes_per_lane-1 的 publisher 判断被编译期折叠，仅末迭代保留
+// 运行时末 lane 分支，与单条路径同构。仅服务 data_desc（read_nbi_multi）。
+template <uint32_t wqes_per_lane>
+struct asccomm_simt_multi_items {
+    uint64_t dsts[wqes_per_lane]; // 本端目标地址（READ 的 local_addr）
+    uint64_t srcs[wqes_per_lane]; // 远端源地址（READ 的 remote_addr）
+    uint32_t lens[wqes_per_lane]; // 记录字节数
+};
+
+template <bool collective, bool commit_flag, asccomm_urma_op_code op_code, auto const& config, uint32_t wqes_per_lane>
+__simt_callee__ inline int32_t asccomm_simt_append_planned_multi_batch_wqe(
+    __ubuf__ asccomm_simt_batch_static_context* context, uint32_t rank, uint32_t size,
+    const asccomm_simt_multi_items<wqes_per_lane>& items)
+{
+    using post_desc = asccomm_simt_data_desc<commit_flag, op_code, config>;
+    static_assert(post_desc::cqe_cnt == 1U, "SIMT batch requests require CQE");
+    if (context->reservation_status != ASCCOMM_SUCCESS || context->item_bb != post_desc::bb_cnt) {
+        return ASCCOMM_FAILED;
+    }
+    asccomm_simt_resolved_post post;
+    asccomm_simt_load_batch_static_post(context, post);
+    const uint32_t round_start = collective ? context->round_start : asccomm_simt_head_idx(context->reserved_head);
+    const uint32_t item_bb = context->item_bb;
+    const uint32_t cur_base = round_start + rank * (wqes_per_lane * item_bb);
+#pragma unroll
+    for (uint32_t k = 0U; k < wqes_per_lane; ++k) {
+        const uint32_t cur_head = cur_base + k * item_bb;
+        __gm__ uint8_t* first_bb =
+            reinterpret_cast<__gm__ uint8_t*>(post.sq_base_addr + post.sq_wqe_size * (cur_head % post.meta.sq_depth));
+        __gm__ uint8_t* second_bb = (cur_head % post.meta.sq_depth) + 1U == post.meta.sq_depth ?
+                                        reinterpret_cast<__gm__ uint8_t*>(post.sq_base_addr) :
+                                        first_bb + ASCCOMM_URMA_WQE_BB_SIZE;
+        const bool round_final = (rank + 1U == size) && (k + 1U == wqes_per_lane);
+        const post_desc desc{reinterpret_cast<__gm__ uint8_t*>(items.srcs[k]),
+                             reinterpret_cast<__gm__ uint8_t*>(items.dsts[k]),
+                             static_cast<uint64_t>(items.lens[k])};
+        if (round_final) {
+            asccomm_simt_emit_final_batch_wqe<true, commit_flag, op_code, config>(context, first_bb, second_bb,
+                                                                                  cur_head, desc);
+        } else {
+            asccomm_simt_emit_final_batch_wqe<false, commit_flag, op_code, config>(context, first_bb, second_bb,
+                                                                                   cur_head, desc);
+        }
+    }
+    return ASCCOMM_SUCCESS;
+}
+
+// Collective multi-append: same barrier pair as the single-WQE path (plan + publish + close),
+// with every lane emitting its wqes_per_lane WQEs between the two syncs. The commit that follows
+// publishes the whole round at once, so the per-round fixed cost divides by the round size.
+template <bool commit_flag, asccomm_urma_op_code op_code, auto const& config, uint32_t wqes_per_lane,
+          typename coop_group>
+__simt_callee__ inline int32_t asccomm_simt_append_final_multi_batch_wqe(
+    __ubuf__ asccomm_simt_batch_static_context* context, uint32_t rank, uint32_t size,
+    const asccomm_simt_multi_items<wqes_per_lane>& items, const coop_group& group)
+{
+    using post_desc = asccomm_simt_data_desc<commit_flag, op_code, config>;
+    if (rank == 0U) {
+        asccomm_simt_plan_group_batch_append<post_desc, wqes_per_lane>(context);
+    }
+    group.sync();
+    const int32_t status =
+        asccomm_simt_append_planned_multi_batch_wqe<true, commit_flag, op_code, config, wqes_per_lane>(
+            context, rank, size, items);
+    group.sync();
+    return status;
+}
+
+// fork(dsa_gather_rmt): K 加深集体读 API（自由函数形态——asccomm facade 类声明在 CANN
+// 公共头树（非仓库镜像），不经 facade 直暴露，改动面收敛在 impl 树）。语义同
+// read_nbi(bh, dst, src, len, group)，但每 lane 一次发射 wqes_per_lane 条：K 加深后
+// append 的 2 屏障 + commit 的 3 屏障 + 门铃/规划/volatile 读均按轮计费一次。
+template <uint32_t wqes_per_lane, auto const& config = URMA_DEFAULT_CFG, typename coop_group>
+__simt_callee__ inline int32_t asccomm_simt_read_nbi_multi(
+    ubc_ctp_batch_handle& batch_handle, const asccomm_simt_multi_items<wqes_per_lane>& items,
+    const coop_group& group)
+{
+    __ubuf__ asccomm_simt_batch_static_context* context =
+        reinterpret_cast<__ubuf__ asccomm_simt_batch_static_context*>(batch_handle.context);
+    ASCCOMM_SIMT_DEBUG_TRAP_IF(
+        context == nullptr, "SIMT URMA read_nbi_multi failed with null batch context\n");
+    return asccomm_simt_append_final_multi_batch_wqe<false, asccomm_urma_op_code::READ, config, wqes_per_lane>(
+        context, batch_handle.group_rank, batch_handle.group_size, items, group);
 }
 
 template <bool refresh_cache>

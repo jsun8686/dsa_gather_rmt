@@ -5,7 +5,7 @@
  * 读取 per-token 记录（kv‖rope 拼接单条），URMA 单边读直写本端 resident 物理块池。
  *
  * 执行模型：__global__ __aicore__ 入口按核均分 pair（request × query 槽位），
- * 每核 cce::async_invoke 起 1024-lane 协作组驱动本核全部通道（多段路由 Plan B：
+ * 每核 cce::async_invoke 起 512-lane 协作组驱动本核全部通道（多段路由 Plan B：
  * 每核 nCh ≤ 8 个独立 endpoint 各一通道，实体平铺表 [core*nCh+c]、句柄在实体
  * offset 0 原位；轮次按 r mod nCh 条纹分派，每通道独立批上下文/在途界护/收尾
  * drain）。
@@ -15,11 +15,12 @@
  *   解析遍（查表 + 三层校验）只写命中成功项 {dst, blkOff=(blk<<32|off),
  *   pairLen=(p<<32|len)}（失败零写——段内天然紧凑，无空洞/哨兵）→ 实际数二次
  *   前缀 → 扁平化（cBase 与 mask 前缀错位时各 lane 段内平移，常态零成本）。
- *   轮次段（滚动流水）：每 lane 每轮恰一条 read_nbi（src 由 blkOff 就地展开）→
- *   每轮一次组批发布（轮 r → 通道 r mod nCh 条纹——各通道 SQ/门铃/引擎独立）；
- *   每通道在途达界护（4096 WQE/通道）由 rank0 单 lane drain、全员停等（停等期
- *   其余通道引擎消化各自在途）；收尾逐通道 drain；队满兜底：rank0 drain 本轮
- *   通道释放后整组重试一次。尾轮以重复末条目补齐（幂等重读，计数不含）。
+ *   轮次段（滚动流水）：每 lane 每轮 K=DSA_SIMT_K_WQES 条连续 read_nbi（src 由
+ *   blkOff 就地展开；K 加深把按轮固定成本 ÷K 摊薄）→ 每轮一次组批发布（轮 r →
+ *   通道 r mod nCh 条纹——各通道 SQ/门铃/引擎独立）；每通道在途达界护（4096
+ *   WQE/通道）由 rank0 单 lane drain、全员停等（停等期其余通道引擎消化各自
+ *   在途）；收尾逐通道 drain；队满兜底：rank0 drain 本轮通道释放后整组重试一
+ *   次。尾轮以重复末条目补齐（幂等重读，计数不含）。
  *
  * 边界 CQE（fork asccomm_src）：组内仅 publisher lane 的 WQE 产 CQE——完成面
  * CQE 计数 = 轮数（32768 条 → 32 个 CQE），逐 WQE ~350ns 的完成消费税被摊薄
@@ -46,10 +47,16 @@
 
 namespace {
 
-constexpr uint32_t DSA_SIMT_LANES = 1024;         // 组宽（微基准实测：1024 lane 整链 23.3ns/请求，128 lane 46.8）
+constexpr uint32_t DSA_SIMT_LANES = 512;          // 组宽（512 实测压制 1024：N=1/2/4 三点 +8.3%/+18%/+30%——
+                                                  // 固定成本随 lane 宽超线性（屏障汇合/尾延迟）+ 每 lane 寄存器
+                                                  // 预算翻倍；历史微基准存档：1024 lane 23.3ns/请求、128 lane 46.8）
+constexpr uint32_t DSA_SIMT_K_WQES = 2;           // K 加深：每 lane 每轮连续发射的 WQE 数。按轮固定成本
+                                                  // （规划/5 屏障/门铃/volatile 读）摊薄 ×K；512×K=2 与旧
+                                                  // 1024-lane 单条同每轮发射数，另收窄屏障之利
+constexpr uint32_t DSA_SIMT_ROUND_ITEMS = DSA_SIMT_LANES * DSA_SIMT_K_WQES;  // 每轮发射总数（条纹/界护/轮号单位）
 constexpr uint32_t DSA_SIMT_DRAIN_LIMIT = 4096;   // 每通道在途界护：该通道已提交未 drain 的 WQE 数（提交
-                                                  // 速率 34.7M/s > 引擎消化，界护防饿死断流与 SQ 溢出；每轮
-                                                  // 1026 BB，每通道 4 轮 ≈ 4100 BB < jetty sqDepth 8192 留
+                                                  // 速率 > 引擎消化，界护防饿死断流与 SQ 溢出；每轮
+                                                  // LANES×K+1 BB，每通道 4 轮 ≈ 4100 BB < jetty sqDepth 8192 留
                                                   // 余量——多通道下各通道独立计数互不挤占）
 constexpr uint32_t DSA_SIMT_MAX_CHANNELS = 8;      // 每核通道槽上限（与实体扩展槽/host 上限三方对齐）
 constexpr uint32_t DSA_SIMT_BATCH_CTX_BYTES = 256; // 每通道批上下文 UB 工作区（make_batch_handle 需求）
@@ -241,23 +248,30 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
         const uint32_t realTotal = counts[2 * DSA_SIMT_LANES + 1];
 
         if (realTotal > 0) {
-            // 轮次段（滚动流水）：每轮发布一次（轮 r → 通道 r mod nCh 条纹），每通道
-            // 独立在途界护：rank0 drain、全员停等
-            const uint32_t total = (realTotal + DSA_SIMT_LANES - 1) / DSA_SIMT_LANES * DSA_SIMT_LANES;
+            // 轮次段（滚动流水）：每轮一次发布（轮 r → 通道 r mod nCh 条纹），每通道
+            // 独立在途界护：rank0 drain、全员停等。K 加深：每 lane 每轮 K 条连续条目
+            // 经 asccomm_simt_read_nbi_multi 一次发射（fork：单 plan/单屏障对/单 commit
+            // 覆盖整轮 LANES×K 条），条目按 lane 分段连续（idx = base + rank×K + k）
+            const uint32_t total = (realTotal + DSA_SIMT_ROUND_ITEMS - 1) / DSA_SIMT_ROUND_ITEMS * DSA_SIMT_ROUND_ITEMS;
             bool failed = false;
-            for (uint32_t base = 0; base < total && !failed; base += DSA_SIMT_LANES) {
-                const uint32_t h = (base / DSA_SIMT_LANES) % nCh;  // 本轮目标通道
+            for (uint32_t base = 0; base < total && !failed; base += DSA_SIMT_ROUND_ITEMS) {
+                const uint32_t h = (base / DSA_SIMT_ROUND_ITEMS) % nCh;  // 本轮目标通道
                 asc::simt::ubc_ctp_batch_handle bh = DsaSimtBatchHandle(channelsCache[h], h, batchBuf, rank);
-                const uint32_t idx = base + rank;
-                const uint32_t ci = (idx < realTotal) ? idx : realTotal - 1;  // 尾轮幂等补齐
-                const uint64_t eDst = list[ci].dst;
-                const uint64_t eBlkOff = list[ci].blkOff;
-                const uint64_t ePairLen = list[ci].pairLen;
-                const uint64_t eLen = ePairLen & 0xFFFFFFFFULL;
-                const uint64_t eSrc = static_cast<uint64_t>(kvAddrTbl[eBlkOff >> 32]) +
-                                      (eBlkOff & 0xFFFFFFFFULL) * ctx->kvRecBytes;
-                int32_t st = ac.read_nbi(bh, reinterpret_cast<__gm__ void *>(eDst),
-                                          reinterpret_cast<__gm__ void *>(eSrc), static_cast<uint32_t>(eLen), group);
+                asc::simt::asccomm_simt_multi_items<DSA_SIMT_K_WQES> items;
+#pragma unroll
+                for (uint32_t k = 0; k < DSA_SIMT_K_WQES; ++k) {
+                    const uint32_t idx = base + rank * DSA_SIMT_K_WQES + k;
+                    const uint32_t ci = (idx < realTotal) ? idx : realTotal - 1;  // 尾轮幂等补齐
+                    const uint64_t eDst = list[ci].dst;
+                    const uint64_t eBlkOff = list[ci].blkOff;
+                    const uint64_t eLen = list[ci].pairLen & 0xFFFFFFFFULL;
+                    const uint64_t eSrc = static_cast<uint64_t>(kvAddrTbl[eBlkOff >> 32]) +
+                                          (eBlkOff & 0xFFFFFFFFULL) * ctx->kvRecBytes;
+                    items.dsts[k] = eDst;
+                    items.srcs[k] = eSrc;
+                    items.lens[k] = static_cast<uint32_t>(eLen);
+                }
+                int32_t st = asc::simt::asccomm_simt_read_nbi_multi<DSA_SIMT_K_WQES>(bh, items, group);
                 if (st != 0) {
                     // 队满兜底（界护收紧后不应触发）：rank0 drain 本轮通道释放 SQ 后整组重试一次
                     if (rank == 0) {
@@ -273,16 +287,15 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                         break;
                     }
                     committed[h] = 0;
-                    st = ac.read_nbi(bh, reinterpret_cast<__gm__ void *>(eDst),
-                                     reinterpret_cast<__gm__ void *>(eSrc), static_cast<uint32_t>(eLen), group);
+                    st = asc::simt::asccomm_simt_read_nbi_multi<DSA_SIMT_K_WQES>(bh, items, group);
                 }
                 if (st != 0) {
                     if (rank == 0) {
                         // 低位字节 = 失败轮次（原 pair 序 mod 256 歧义大，轮号判别力强）
-                        errState[0] = 0x200 + ((base / DSA_SIMT_LANES) & 0xFF) +
+                        errState[0] = 0x200 + ((base / DSA_SIMT_ROUND_ITEMS) & 0xFF) +
                                       (static_cast<uint64_t>(static_cast<uint32_t>(st)) << 16);
                         // 取证：失败时刻快照。判读基准——w3 为推导式 context 指针（__ubuf__*
-                        // 转 u64 多为伪影，仅作记录）；w4 高低 32 位应为 {0, 1024}；w5 应为
+                        // 转 u64 多为伪影，仅作记录）；w4 高低 32 位应为 {0, 512}；w5 应为
                         // {sq_depth, cq_depth}（垃圾=UB 区异常）；w6 高位 0xffffffff=预留失败
                         // 常态，低位 item_bb：0=首轮即败，1=先前轮成功后败；w7=缓存尾
                         statusSlot[3] = reinterpret_cast<uint64_t>(bh.context);
@@ -309,7 +322,7 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                     failed = true;
                     break;
                 }
-                committed[h] += DSA_SIMT_LANES;
+                committed[h] += DSA_SIMT_ROUND_ITEMS;
                 if (committed[h] >= DSA_SIMT_DRAIN_LIMIT) {
                     // 该通道在途界护：rank0 单 lane drain（契约：单 lane 且全体发帖已返回），
                     // 其余 lane 停等——停等期其余通道引擎消化各自在途
