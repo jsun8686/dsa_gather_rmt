@@ -100,7 +100,13 @@ struct alignas(sizeof(ulonglong2)) asccomm_simt_batch_static_context {
     uint64_t remote_eid_l;
     uint64_t remote_eid_h;
     uint64_t token_word;
-    uint64_t reserved_head; // Packed SQ and CQ counters advanced by group reservations before commit.
+    // fork(dsa_gather_rmt)：以下三字段（reserved_head/round_start/reservation_status）
+    // 与 item_bb 同为"rank0 每轮写、全体 lane 屏障后读"的跨 lane 共享域——BiSheng 内联
+    // tile 同步不构成非 volatile UB 读的完整屏障，读会被寄存器缓存跨 group.sync() 复用
+    // （lane 间读到分裂值：reservation_status 致 st 分裂→fallback 分支屏障失配；
+    // round_start/reserved_head 致写错槽/发旧头）。写者恒为单 lane，无写写竞争，与
+    // item_bb 同理由一并 volatile。
+    volatile uint64_t reserved_head; // Packed SQ and CQ counters advanced by group reservations before commit.
 
     uint32_t sq_wqe_size;
     uint32_t sq_depth;
@@ -108,12 +114,12 @@ struct alignas(sizeof(ulonglong2)) asccomm_simt_batch_static_context {
     uint32_t cached_sq_tail;
     uint32_t cached_cq_tail;
 
-    uint32_t round_start; // SQ counter before the current group reservation.
+    volatile uint32_t round_start; // SQ counter before the current group reservation.
     // Different lanes initialize, publish and clear this field. Keep the UB accesses explicit
     // across group.sync(), including when BiSheng inlines single-warp tile synchronization.
     volatile uint32_t item_bb; // WQE width in basic blocks; zero when a collective batch is empty.
     uint32_t group_size;
-    int32_t reservation_status; // Result of the latest reservation attempt.
+    volatile int32_t reservation_status; // Result of the latest reservation attempt.
 };
 static_assert(
     sizeof(asccomm_simt_batch_static_context) <= ASCCOMM_SIMT_BATCH_CONTEXT_BYTES,

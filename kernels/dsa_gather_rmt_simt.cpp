@@ -95,6 +95,21 @@ __simt_callee__ inline bool DsaSimtResolveHit(const __gm__ SimtGatherCtx *ctx, u
     return true;
 }
 
+// 现构短命批句柄（调用即弃）：context 恒 = batchBuf + h×CTX（make_batch_handle 写入
+// 位，同一算术重推导）；rank/size 为组常量。长命 per-lane 状态只存纯 u64 通道值——
+// __ubuf__* 指针与 u32 字段不进跨屏障长命数组（寄存器压力回落旧内核量级，杜绝库共享
+// 域被编译器寄存器缓存跨 group.sync() 复用的土壤）
+inline asc::simt::ubc_ctp_batch_handle DsaSimtBatchHandle(uint64_t channel, uint32_t h,
+                                                            __ubuf__ uint8_t *batchBuf, uint32_t rank)
+{
+    asc::simt::ubc_ctp_batch_handle bh;
+    bh.channel = channel;
+    bh.context = reinterpret_cast<__ubuf__ uint64_t *>(batchBuf + h * DSA_SIMT_BATCH_CTX_BYTES);
+    bh.group_rank = rank;
+    bh.group_size = DSA_SIMT_LANES;
+    return bh;
+}
+
 __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
     const __gm__ SimtGatherCtx *ctx, __gm__ uint8_t *listBase, __gm__ uint64_t *statusSlot, uint64_t mcEntity,
     uint64_t pairBegin, uint64_t pairEnd, __ubuf__ uint8_t *batchBuf, __ubuf__ uint32_t *counts,
@@ -137,15 +152,19 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
     const uint32_t nChRaw = *reinterpret_cast<const __gm__ uint32_t *>(mcEnt + 8);
     const uint32_t nCh = nChRaw < 1U ? 1U : (nChRaw > DSA_SIMT_MAX_CHANNELS ? DSA_SIMT_MAX_CHANNELS : nChRaw);
     const __gm__ uint64_t *chTbl = reinterpret_cast<const __gm__ uint64_t *>(mcEnt + 24);
-    asc::simt::ubc_ctp_batch_handle batches[DSA_SIMT_MAX_CHANNELS];
+    // 句柄瘦身：长命 per-lane 状态只存纯 u64 通道值（channelsCache）；context 恒可由
+    // batchBuf+h×256 推导、rank/size 为组常量——调用时经 DsaSimtBatchHandle 现构短命
+    // 句柄（见其注释）
+    uint64_t channelsCache[DSA_SIMT_MAX_CHANNELS] = {0};
     for (uint32_t c = 0; c < nCh; ++c) {
-        batches[c] = ac.make_batch_handle(chTbl[c], batchBuf + c * DSA_SIMT_BATCH_CTX_BYTES,
-                                          DSA_SIMT_BATCH_CTX_BYTES, group);
+        const asc::simt::ubc_ctp_batch_handle mk = ac.make_batch_handle(
+            chTbl[c], batchBuf + c * DSA_SIMT_BATCH_CTX_BYTES, DSA_SIMT_BATCH_CTX_BYTES, group);
+        channelsCache[c] = mk.channel;
     }
-    // 取证（rank0，状态页空闲字 [2..7]——协议只写 [0]/[1]）：w2 = make 时刻 context
-    // 指针基线；w3..w7 由 0x200 失败分支在失败时刻补齐
+    // 取证（rank0，状态页空闲字 [2..7]——协议只写 [0]/[1]）：w2 = 存活标记（CTX 字节
+    // 数）；w3..w7 由 0x200 失败分支在失败时刻补齐
     if (rank == 0) {
-        statusSlot[2] = reinterpret_cast<uint64_t>(batches[0].context);
+        statusSlot[2] = DSA_SIMT_BATCH_CTX_BYTES;
         asc_threadfence();
     }
 
@@ -228,6 +247,7 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
             bool failed = false;
             for (uint32_t base = 0; base < total && !failed; base += DSA_SIMT_LANES) {
                 const uint32_t h = (base / DSA_SIMT_LANES) % nCh;  // 本轮目标通道
+                asc::simt::ubc_ctp_batch_handle bh = DsaSimtBatchHandle(channelsCache[h], h, batchBuf, rank);
                 const uint32_t idx = base + rank;
                 const uint32_t ci = (idx < realTotal) ? idx : realTotal - 1;  // 尾轮幂等补齐
                 const uint64_t eDst = list[ci].dst;
@@ -236,12 +256,12 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                 const uint64_t eLen = ePairLen & 0xFFFFFFFFULL;
                 const uint64_t eSrc = static_cast<uint64_t>(kvAddrTbl[eBlkOff >> 32]) +
                                       (eBlkOff & 0xFFFFFFFFULL) * ctx->kvRecBytes;
-                int32_t st = ac.read_nbi(batches[h], reinterpret_cast<__gm__ void *>(eDst),
+                int32_t st = ac.read_nbi(bh, reinterpret_cast<__gm__ void *>(eDst),
                                           reinterpret_cast<__gm__ void *>(eSrc), static_cast<uint32_t>(eLen), group);
                 if (st != 0) {
                     // 队满兜底（界护收紧后不应触发）：rank0 drain 本轮通道释放 SQ 后整组重试一次
                     if (rank == 0) {
-                        errState[1] = static_cast<uint64_t>(static_cast<int64_t>(ac.drain(batches[h])));
+                        errState[1] = static_cast<uint64_t>(static_cast<int64_t>(ac.drain(bh)));
                     }
                     group.sync();
                     const int32_t ds = static_cast<int32_t>(static_cast<int64_t>(errState[1]));
@@ -253,7 +273,7 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                         break;
                     }
                     committed[h] = 0;
-                    st = ac.read_nbi(batches[h], reinterpret_cast<__gm__ void *>(eDst),
+                    st = ac.read_nbi(bh, reinterpret_cast<__gm__ void *>(eDst),
                                      reinterpret_cast<__gm__ void *>(eSrc), static_cast<uint32_t>(eLen), group);
                 }
                 if (st != 0) {
@@ -261,17 +281,15 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                         // 低位字节 = 失败轮次（原 pair 序 mod 256 歧义大，轮号判别力强）
                         errState[0] = 0x200 + ((base / DSA_SIMT_LANES) & 0xFF) +
                                       (static_cast<uint64_t>(static_cast<uint32_t>(st)) << 16);
-                        // 取证：失败时刻快照。判读基准——w3==w2 且非 0（漂移=V1 存储损坏）；
-                        // w4 高低 32 位应为 {0, 1024}（句柄 rank/size 坏=V1）；w5 应为
-                        // {sqDepth(≈8192), cqDepth}（垃圾=V2 UB 区被覆写）；w6 高位
-                        // 0xffffffff=预留失败常态，低位 item_bb：0=首轮即败，1=先前轮
-                        // 成功后败（界护域）；w7=缓存尾（空间检查数值）
-                        statusSlot[3] = reinterpret_cast<uint64_t>(batches[h].context);
-                        statusSlot[4] = (static_cast<uint64_t>(batches[h].group_rank) << 32) |
-                                        batches[h].group_size;
+                        // 取证：失败时刻快照。判读基准——w3 为推导式 context 指针（__ubuf__*
+                        // 转 u64 多为伪影，仅作记录）；w4 高低 32 位应为 {0, 1024}；w5 应为
+                        // {sq_depth, cq_depth}（垃圾=UB 区异常）；w6 高位 0xffffffff=预留失败
+                        // 常态，低位 item_bb：0=首轮即败，1=先前轮成功后败；w7=缓存尾
+                        statusSlot[3] = reinterpret_cast<uint64_t>(bh.context);
+                        statusSlot[4] = (static_cast<uint64_t>(bh.group_rank) << 32) | bh.group_size;
                         const __ubuf__ asc::simt::asccomm_simt_batch_static_context *fc =
                             reinterpret_cast<const __ubuf__ asc::simt::asccomm_simt_batch_static_context *>(
-                                batches[h].context);
+                                bh.context);
                         statusSlot[5] = (static_cast<uint64_t>(fc->sq_depth) << 32) | fc->cq_depth;
                         statusSlot[6] = (static_cast<uint64_t>(static_cast<uint32_t>(fc->reservation_status))
                                          << 32) |
@@ -283,7 +301,7 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                     break;
                 }
                 // 每轮立即发布（滚动门铃；边界 CQE 模式下该通道完成面每轮仅 1 个 CQE）
-                const int32_t cs = ac.batch_commit(batches[h], group);
+                const int32_t cs = ac.batch_commit(bh, group);
                 if (cs != 0) {
                     if (rank == 0) {
                         errState[0] = 0x400 + (static_cast<uint64_t>(static_cast<uint32_t>(cs)) & 0xFFFFFF);
@@ -296,7 +314,7 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                     // 该通道在途界护：rank0 单 lane drain（契约：单 lane 且全体发帖已返回），
                     // 其余 lane 停等——停等期其余通道引擎消化各自在途
                     if (rank == 0) {
-                        errState[1] = static_cast<uint64_t>(static_cast<int64_t>(ac.drain(batches[h])));
+                        errState[1] = static_cast<uint64_t>(static_cast<int64_t>(ac.drain(bh)));
                     }
                     group.sync();
                     const int32_t ds = static_cast<int32_t>(static_cast<int64_t>(errState[1]));
@@ -324,7 +342,8 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
             statusSlot[0] = DSA_RMT_STAGE_QUEUE_OK;
             for (uint32_t c = 0; c < nCh && errCode == 0; ++c) {
                 // 逐通道收尾 drain（空通道 poll 秒回：tail==expect 即成功，安全）
-                const int32_t ds = ac.drain(batches[c]);
+                asc::simt::ubc_ctp_batch_handle bh = DsaSimtBatchHandle(channelsCache[c], c, batchBuf, rank);
+                const int32_t ds = ac.drain(bh);
                 if (ds != 0) {
                     errCode = 0x500 + (static_cast<uint64_t>(static_cast<uint32_t>(ds)) & 0xFFFFFF);
                 }
