@@ -404,15 +404,14 @@ extern "C" __global__ __aicore__ void dsa_gather_rmt(
         return;
     }
 
+    // slice 步长从 host 预置 ctx 推导（python/host/kernel 三端同源公式）
+    const __gm__ SimtGatherCtx *ctx = reinterpret_cast<const __gm__ SimtGatherCtx *>(workspace);
     const __gm__ uint64_t *mcTbl = reinterpret_cast<const __gm__ uint64_t *>(rmtMultiChannels);
     // Plan B：平铺实体表 [core*nCh + c]（每实体恒 1 通道，句柄在 offset 0 原位）；
     // 本核切片基址传 VF（VF 经 ctx->nChannels 取通道数）
     const uint32_t nChRaw = ctx->nChannels;
     const uint32_t nCh = nChRaw < 1U ? 1U : (nChRaw > DSA_SIMT_MAX_CHANNELS ? DSA_SIMT_MAX_CHANNELS : nChRaw);
     const __gm__ uint64_t *mcCore = mcTbl + static_cast<uint64_t>(coreId) * nCh;
-
-    // slice 步长从 host 预置 ctx 推导（python/host/kernel 三端同源公式）
-    const __gm__ SimtGatherCtx *ctx = reinterpret_cast<const __gm__ SimtGatherCtx *>(workspace);
     const uint64_t sliceBytes = DSA_SIMT_CTX_BYTES + ctx->listEntries * DSA_SIMT_LIST_ENTRY_BYTES;
     __gm__ uint8_t *slice = reinterpret_cast<__gm__ uint8_t *>(workspace) + static_cast<uint64_t>(coreId) *
                                                                               sliceBytes;
