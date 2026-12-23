@@ -9,13 +9,14 @@
  * 首字段 = channels[0]，单通道/核；多段路由为后续项）。
  *
  * chunk 两相结构（workspace 动态容量，逐 chunk 复用）：
- *   准备段（单遍）：lane 各扫本核 pair 区间的连续子块，命中项带块级解析微缓存
- *   （per-lane 寄存器，跨 chunk 持久：请求级 poolEntry、逻辑块键→srcBlk/dstBlk，
- *   键命中免表读链——0deb858^ RmtResolveCache 同源），查表+三层校验后只写命中
- *   成功项 {dst, blkOff=(blk<<32|off), pairLen=(p<<32|len)} 入定长段
- *   [rank×laneBlk,…)——写入终点恒 ≤ chunkPairs ≤ listEntries（hi 钳制封顶，
- *   名义段总和 1024×⌈chunkPairs/1024⌉ 只是地址算术非写入量）；实际数前缀 →
- *   扁平化（mask 空洞与校验失败错位时各 lane 段内左移，复制量恒 realCnt）。
+ *   准备段：lane 各扫本核 pair 区间的连续子块——计数遍（mask）→ rank0 前缀 →
+ *   解析遍（块级解析微缓存 + 查表 + 三层校验）只写命中成功项 {dst,
+ *   blkOff=(blk<<32|off), pairLen=(p<<32|len)}（失败零写——段内天然紧凑，无
+ *   空洞/哨兵）→ 实际数二次前缀 → 扁平化（cBase 与 mask 前缀错位时各 lane 段内
+ *   平移，常态零成本）。微缓存 = per-lane 寄存器（跨 chunk 持久），键命中免表读
+ *   链（0deb858^ RmtResolveCache 同源）。
+ *   注：计数遍不只供偏移——mask 空洞前置排除使扁平化平移≈0，是并行左移的写入
+ *   安全承重墙（定长段+全量左移方案会跨 lane 写/读源重叠，golden 已实测翻车）。
  *   轮次段（滚动流水）：每 lane 每轮恰一条 read_nbi（src 由 blkOff 就地展开）→
  *   每轮一次组批发布；在途达界护（4096）由 rank0 单 lane drain、全员停等（停等
  *   期引擎消化在途）；收尾一次 drain；队满兜底：rank0 drain 释放后整组重试一次。
@@ -178,16 +179,35 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
             (chunkStart + ctx->listEntries < pairEnd) ? chunkStart + ctx->listEntries : pairEnd;
         const uint64_t chunkPairs = chunkEnd - chunkStart;
 
-        // 解析遍（单遍，免计数遍与前缀①）：lane 各扫连续子块（行 locality 私有），
-        // 命中项带微缓存查表+三层校验，紧凑写入定长段 [rank×laneBlk, …)——写入
-        // 终点恒 ≤ chunkPairs ≤ listEntries（hi 钳制封顶；名义段总和
-        // 1024×⌈chunkPairs/1024⌉ 只是地址算术，非写入量）；mask 空洞与校验失败
-        // 的错位统一交给扁平化。实际数入 counts 第二区（counts 第一区退役闲置）
+        // 计数遍：lane 各扫连续子块（行 locality 私有）。mask 空洞前置排除——
+        // 段基址即 mask 计数前缀，扁平化平移仅剩校验失败量（≈0），并行左移安全
         const uint64_t laneBlk = (chunkPairs + DSA_SIMT_LANES - 1) / DSA_SIMT_LANES;
         const uint64_t lo = chunkStart + static_cast<uint64_t>(rank) * laneBlk;
         const uint64_t hi = (lo + laneBlk < chunkEnd) ? lo + laneBlk : chunkEnd;
-        const uint32_t segBase = static_cast<uint32_t>(static_cast<uint64_t>(rank) * laneBlk);
-        uint32_t j = segBase;
+        uint32_t cnt = 0;
+        for (uint64_t p = lo; p < hi; ++p) {
+            if (maskTbl[p] != 0) {
+                ++cnt;
+            }
+        }
+        counts[rank] = cnt;
+        group.sync();
+        if (rank == 0) {  // 前缀（就地覆写为偏移），counts[LANES] = 总命中
+            uint32_t sum = 0;
+            for (uint32_t i = 0; i < DSA_SIMT_LANES; ++i) {
+                const uint32_t c = counts[i];
+                counts[i] = sum;
+                sum += c;
+            }
+            counts[DSA_SIMT_LANES] = sum;
+        }
+        group.sync();
+        const uint32_t jBegin = counts[rank];
+        const uint32_t jEnd = (rank + 1 < DSA_SIMT_LANES) ? counts[rank + 1] : counts[DSA_SIMT_LANES];
+
+        // 解析遍：命中项带微缓存查表解析，仅写成功项（段内天然紧凑——失败零写零
+        // 搬运，无空洞无哨兵）；实际数入 counts 第二区
+        uint32_t j = jBegin;
         for (uint64_t p = lo; p < hi; ++p) {
             if (maskTbl[p] == 0) {
                 continue;
@@ -201,7 +221,7 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
                 ++j;
             }
         }
-        counts[DSA_SIMT_LANES + 1 + rank] = j - segBase;
+        counts[DSA_SIMT_LANES + 1 + rank] = j - jBegin;
         group.sync();
         if (rank == 0) {  // 实际数前缀（就地覆写为扁平基址），counts[2*LANES+1] = 实际总数
             uint32_t sum = 0;
@@ -214,15 +234,14 @@ __simt_vf__ __launch_bounds__(DSA_SIMT_LANES) inline void DsaGatherRmtVf(
         }
         group.sync();
         const uint32_t cBase = counts[DSA_SIMT_LANES + 1 + rank];
-        const uint32_t realCnt = j - segBase;
-        if (cBase != segBase) {
-            // 扁平化：mask 空洞与失败项错位时各 lane 段内左移（升序索引下行复制
-            // 安全；目标区仅覆盖陈旧/未写区，不与他 lane 活动源重叠——cBase 前缀
-            // 单调保证）；每 lane 复制量恒 realCnt×24B 与触发频度无关
+        const uint32_t realCnt = j - jBegin;
+        if (cBase != jBegin) {
+            // 扁平化：失败致错位时各 lane 段内左移（升序索引下行复制安全；目标区
+            // 仅覆盖陈旧/未写区，不与他 lane 活动源重叠——cBase 前缀单调保证）
             for (uint32_t i = 0; i < realCnt; ++i) {
-                list[cBase + i].dst = list[segBase + i].dst;
-                list[cBase + i].blkOff = list[segBase + i].blkOff;
-                list[cBase + i].pairLen = list[segBase + i].pairLen;
+                list[cBase + i].dst = list[jBegin + i].dst;
+                list[cBase + i].blkOff = list[jBegin + i].blkOff;
+                list[cBase + i].pairLen = list[jBegin + i].pairLen;
             }
         }
         group.sync();  // 无条件屏障（分支内同步遇发散死锁）
